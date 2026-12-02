@@ -141,6 +141,15 @@ test('relay error handling', async (t) => {
     assert.equal(calls.length, 0);
   });
 
+  await t.test('/messages still accepts after=0, which callers page from', async () => {
+    calls = [];
+    responder = () => json(200, []);
+    const r = await req(`/messages?channelId=${CH}&after=0&limit=100`);
+    assert.equal(r.status, 200);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /after=0/);
+  });
+
   await t.test('non-string content is refused', async () => {
     calls = [];
     responder = () => json(200, {});

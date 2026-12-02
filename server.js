@@ -383,8 +383,12 @@ app.get('/messages', requireAuth, async (req, res) => {
   try {
     const { channelId, after, around, limit } = req.query;
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
-    const bad = firstBadId({ channelId, after, around });
+    const bad = firstBadId({ channelId });
     if (bad) return rejectBadId(res, bad);
+    // Paging cursors are any id-like number; callers page from `after=0`.
+    for (const [field, v] of Object.entries({ after, around })) {
+      if (v !== undefined && !/^\d{1,20}$/.test(String(v))) return rejectBadId(res, field);
+    }
 
     let query;
     if (around) query = `?around=${encodeURIComponent(around)}${limit ? `&limit=${encodeURIComponent(limit)}` : ''}`;
