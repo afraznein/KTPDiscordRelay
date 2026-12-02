@@ -19,6 +19,7 @@ header. Deployed on Google Cloud Run.
 - `server.js` - Main Express server
 - `package.json` - Node.js dependencies
 - `Dockerfile` - Container build definition
+- `test/` - `node:test` suites against a stubbed `fetch` (`npm test`, run by CI)
 - `README.md` - Full documentation
 - `CHANGELOG.md` - Version history
 
@@ -47,6 +48,10 @@ from the shared checkout (the image is whatever is in the directory):
 gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot   # run inside that worktree
 ```
 The full sequence is in the `relay-dev` skill.
+
+⚠️ **1.3.0 is merged but NOT deployed.** `main` carries the 30s `429` window, the `502`/`504` bodies,
+id validation and `/reactions` paging; the serving revision predates them. Until a new revision ships,
+read caller behaviour from CHANGELOG 1.2.0, not from `server.js` on `main`.
 
 ⚠️ **The service runs with `--min-instances=1`** (since revision `00041-qll`, 2026-09-29). With scale-to-zero, the first
 burst after 15–20 minutes of fleet-wide quiet hit a cold container, and the plugins' 3 s `/health` prewarm timed out on
@@ -92,7 +97,8 @@ The full list, with the error statuses, is in README § API Endpoints.
 - `ktp-scheduled-restart.sh` - nightly restart notifications
 - KTPInfrastructure monitoring - crashreporter, perf-rollup, fleet-health, audit-fleet-drift, deploy.py
 - KTPScoreBot-ScoreParser + KTPScoreBot-WeeklyMatches (Apps Script)
-- KTPAdminBot - verdict embeds (relay delivers the Acknowledge button; the bot handles interactions on its own gateway)
+- KTPAntiCheat API ops alerts, KTPFileDistributor, KTPProfileAggregator
+- **Not** KTPAdminBot: per-session verdict embeds and their Acknowledge button go from the AC API through the bot's own listener, so clicks reach the process that handles them
 
 ## Authentication
 All authenticated endpoints require an `X-Relay-Auth` header, compared **timing-safe**

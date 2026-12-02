@@ -1,10 +1,16 @@
 # KTP Discord Relay
 
-**Version 1.3.0** | HTTP relay service for KTP competitive infrastructure to Discord API
+HTTP relay service for KTP competitive infrastructure to Discord API. Version history: [CHANGELOG.md](CHANGELOG.md).
 
 A Node.js/Express HTTP relay that forwards requests from KTP services to the Discord API V10. Stateless proxy deployed on Google Cloud Run that handles authentication, retry logic, and rate limiting.
 
 Part of the [KTP Competitive Infrastructure](https://github.com/afraznein).
+
+> ⚠️ **This README describes `main`, which is ahead of production.** 1.3.0 (the 30s `429`
+> window, the `502`/`504` error bodies, id validation, `/reactions` paging) is merged but has
+> not been deployed to Cloud Run yet. Until a new revision ships, callers get the 1.2.0
+> behaviour — a long `429` burst can still end as `500`, and the error table below does not
+> apply. [CHANGELOG.md](CHANGELOG.md) records which version is deployed.
 
 ---
 
@@ -17,6 +23,8 @@ Enables KTP game server plugins and backend services to communicate with Discord
 - **KTPFileChecker** - File consistency alerts
 - **KTPAdminAudit** - Admin action logging
 - **KTPHLTVRecorder** - HLTV restart notices
+- **KTPAntiCheat API** - ops alerts (per-session verdict embeds go through KTPAdminBot's own gateway, not the relay)
+- **KTPFileDistributor**, **KTPProfileAggregator** and the KTPInfrastructure monitors (crash reporter, perf rollup, fleet health) - distribution results and ops alerts
 - **KTP Score Parser** (Apps Script) - Match statistics
 - **KTPScoreBot-WeeklyMatches** (Apps Script) - Weekly recaps and leaderboards
 
@@ -78,7 +86,7 @@ All authenticated endpoints require `X-Relay-Auth` header.
 
 | Status | Body | Meaning |
 |--------|------|---------|
-| `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). Nothing was sent to Discord. |
+| `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. Nothing was sent to Discord. |
 | `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
 | `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window. Nothing was posted; resend after `retry_after` seconds. |
 | `502` | `{error: 'discord_unavailable', discord_status, may_have_posted}` | Discord answered 5xx. On a write `may_have_posted` is `true`: check before resending, or you may post twice. |
@@ -172,9 +180,9 @@ gcloud beta run services logs tail discord-relay --region us-central1 --project 
 
 - **Stateless** - Each request is independent. The service runs with `--min-instances=1`, so it does not scale to zero (see `CLAUDE.md` for why).
 - **Retry with backoff** - A `429` is resent on every method, honouring Discord's `Retry-After` (header or body `retry_after`), until 30s have passed since the first attempt; a wait that would run past that ends the request at once with a `429` to the caller. A 5xx or transport error on a write (`POST`/`PATCH`) is terminal and surfaced, never resent — the write may already have committed. Reads retry those with exponential backoff. Each outbound request carries a 10s timeout.
-- **Mentions stripped by default** - outgoing messages default to `allowed_mentions: { parse: [] }`; callers may pass an explicit `allowed_mentions` on `POST /reply` or `POST /edit` to opt in (used by the crash reporter, perf rollup, fleet health, and admin-bot verdict embeds). `/dm` sends none.
-- **Per-caller identity + ping scoping (DR5/DR4)** - `RELAY_KEYS_JSON` lets each caller carry its own secret and its own allowlist of role/user IDs; `requireAuth` sets `req.caller` from whichever key matched, and `POST /reply` / `POST /edit` reject an `allowed_mentions` that names an ID outside that caller's list (403, before the request ever reaches Discord) — including a `parse:["everyone"|"roles"|"users"]` attempt to sidestep the list. A caller still authenticating via `RELAY_SHARED_SECRET` (or `RELAY_LEGACY_SECRET` during a rotation window) is a "wildcard" caller and keeps the unrestricted passthrough above — that grandfathers today's crashreporter `@everyone`, perf-rollup/fleet-health pings and AdminBot until each is issued its own key. Every authenticated request logs `caller.id`.
-- **Interactive components passthrough** - `POST /reply` forwards an optional `components` array (action rows with buttons/selects); this is what delivers the KTPAdminBot Acknowledge button. The relay only delivers the component — KTPAdminBot handles the resulting interactions on its own gateway.
+- **Mentions stripped by default** - outgoing messages default to `allowed_mentions: { parse: [] }`; callers may pass an explicit `allowed_mentions` on `POST /reply` or `POST /edit` to opt in (used by the crash reporter, perf rollup and fleet health). `/dm` sends none.
+- **Per-caller identity + ping scoping (DR5/DR4)** - `RELAY_KEYS_JSON` lets each caller carry its own secret and its own allowlist of role/user IDs; `requireAuth` sets `req.caller` from whichever key matched, and `POST /reply` / `POST /edit` reject an `allowed_mentions` that names an ID outside that caller's list (403, before the request ever reaches Discord) — including a `parse:["everyone"|"roles"|"users"]` attempt to sidestep the list. A caller still authenticating via `RELAY_SHARED_SECRET` (or `RELAY_LEGACY_SECRET` during a rotation window) is a "wildcard" caller and keeps the unrestricted passthrough above — that grandfathers today's crashreporter `@everyone` and perf-rollup/fleet-health pings until each is issued its own key. Every authenticated request logs `caller.id`.
+- **Interactive components passthrough** - `POST /reply` forwards an optional `components` array (action rows with buttons/selects). It was added for the KTPAdminBot Acknowledge button; verdict embeds now go out through KTPAdminBot itself, so that the clicks reach the process that handles them. The field stays: endpoints only change additively.
 - **Content truncation** - Messages capped at 1900 chars (Discord limit is 2000)
 - **Emoji cache** - In-memory 60s TTL for guild emoji lookups
 
