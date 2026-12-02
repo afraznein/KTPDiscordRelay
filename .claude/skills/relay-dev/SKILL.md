@@ -17,17 +17,19 @@ restart notification, and admin-bot embed flows through it.
 
 ## Load-bearing behavior — never remove or "tighten"
 - **`allowed_mentions` passthrough**: crashreporter `@everyone`, perf-rollup role
-  pings, fleet-health user pings, and AdminBot all depend on it. Stripping or
-  defaulting it silently kills paging.
-- **`components` passthrough**: delivers AdminBot's Acknowledge button (the bot
-  handles interactions on its own gateway; the relay only delivers).
+  pings and fleet-health user pings depend on it. Stripping or defaulting it
+  silently kills paging.
+- **`components` passthrough**: added for AdminBot's Acknowledge button. Verdict
+  embeds now go out through AdminBot itself, but the field is part of the
+  `/reply` contract — keep it (additive changes only, below).
 - These were once unversioned drive-by additions — they are now documented in the
   CHANGELOG. Keep them documented.
 
 ## Compatibility contract
 Consumers you cannot easily update call this service: AMX plugins over
-KTPAmxxCurl (`ktp_discord.inc`), `ktp-scheduled-restart.sh` on 5 hosts,
-KTPInfrastructure monitors, Apps Script score bots, KTPAdminBot. Therefore:
+KTPAmxxCurl (`ktp_discord.inc`), `ktp-scheduled-restart.sh` on every game host,
+KTPInfrastructure monitors, Apps Script score bots, the KTPAntiCheat API's ops
+alerts, KTPFileDistributor and KTPProfileAggregator. Therefore:
 - Never change an existing endpoint's path, method, auth header, or required
   fields. Additive changes only; new behavior goes on new fields/endpoints.
 - Fleet-side callers are plain curl from Pawn — no retries, no content
@@ -68,8 +70,7 @@ git -C "N:/Nein_/KTP Git Projects/KTPDiscordRelay" worktree remove C:/ktp-wt-rel
 ```
 Record the commit SHA you deployed beside the revision id in the CHANGELOG.
 If auth is needed, `gcloud auth login` is interactive — have the operator run it
-(the `!` prefix in the prompt runs commands in-session), or use the FIFO
-technique noted in memory `gcloud-wsl-relay-deploy`.
+(the `!` prefix in the prompt runs commands in-session).
 
 ## Post-deploy verification (all four, every time)
 1. `GET /health` → 200.
