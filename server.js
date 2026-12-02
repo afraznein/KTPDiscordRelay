@@ -59,8 +59,10 @@ const crypto = require('crypto');
 function ts() { return new Date().toISOString(); }
 function nowIso() { return ts(); } // keep compatibility
 
+const { version: RELAY_VERSION } = require('./package.json');
+
 function discordStyleUA() {
-  return 'DiscordBot (https://github.com/discord/discord-api-docs, v10) Relay/1.2.0';
+  return `DiscordBot (https://github.com/discord/discord-api-docs, v10) Relay/${RELAY_VERSION}`;
 }
 
 // Shared headers for Discord API
@@ -147,67 +149,149 @@ function mentionsAllowed(caller, allowed_mentions) {
 // timeout so a caller that already gave up doesn't leave a long-lived attempt.
 const FETCH_TIMEOUT_MS = 10_000;
 
-async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 600 } = {}) {
-  let attempt = 0;
-  let lastErr = null;
+// A 429 is rejected before Discord processes the request, so it is always safe
+// to resend; it is bounded by elapsed time rather than a count because one burst
+// from the whole fleet can 429 the same channel several times in a row.
+const RATE_LIMIT_DEADLINE_MS = 30_000;
+const RATE_LIMIT_MAX_ATTEMPTS = 10;
+const RATE_LIMIT_MIN_WAIT_MS = 50;
 
+// kind: 'rate_limited' | 'upstream' (Discord 5xx) | 'timeout' | 'transport'
+class DiscordError extends Error {
+  constructor(kind, message, { status = null, retryAfterMs = null, isWrite = false } = {}) {
+    super(message);
+    this.name = 'DiscordError';
+    this.kind = kind;
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+    this.isWrite = isWrite;
+  }
+}
+
+function parseRetryAfterHeader(h) {
+  if (!h) return null;
+  const asSeconds = Number(h);
+  if (Number.isFinite(asSeconds)) return Math.max(asSeconds * 1000, 0);
+  const asDate = Date.parse(h);
+  if (Number.isFinite(asDate)) return Math.max(asDate - Date.now(), 0);
+  return null;
+}
+
+function parseRetryAfterBody(text) {
+  try {
+    const j = JSON.parse(text);
+    const secs = Number(j && j.retry_after);
+    return Number.isFinite(secs) ? Math.max(secs * 1000, 0) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 600, deadlineMs = RATE_LIMIT_DEADLINE_MS } = {}) {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const started = Date.now();
 
   // A 5xx or transport error on a non-idempotent write (POST/PATCH) may have
   // landed AFTER Discord already committed the message — resending would post a
-  // duplicate. So writes never auto-retry those; only 429 (which Discord rejects
-  // before processing the write) and idempotent methods retry.
+  // duplicate. So writes never auto-retry those; only 429 retries on a write.
   const method = (options.method || 'GET').toUpperCase();
   const isWrite = method === 'POST' || method === 'PATCH';
 
-  function parseRetryAfter(h) {
-    if (!h) return null;
-    // Numeric seconds per RFC
-    const asSeconds = Number(h);
-    if (Number.isFinite(asSeconds)) return Math.min(asSeconds * 1000, 60_000);
-    // Or HTTP-date
-    const asDate = Date.parse(h);
-    if (Number.isFinite(asDate)) {
-      const delta = asDate - Date.now();
-      return Math.min(Math.max(delta, 0), 60_000);
-    }
-    return null;
-  }
+  let failures = 0;      // 5xx / transport attempts, bounded by `retries`
+  let rateLimited = 0;   // 429 attempts, bounded by the deadline
 
-  while (attempt <= retries) {
+  for (;;) {
+    let resp;
     try {
-      const resp = await fetch(url, {
+      resp = await fetch(url, {
         ...options,
         signal: options.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-
-      if (resp.status === 429 || resp.status >= 500) {
-        const body = await resp.text().catch(() => '');
-        lastErr = new Error(`HTTP ${resp.status} ${url} body=${body.slice(0,200)}`);
-
-        const retryable = resp.status === 429 || !isWrite;
-        if (!retryable || attempt === retries) throw lastErr;
-
-        // honor Retry-After when present (cap at 60s to be safe on Cloud Run)
-        const retryAfter = parseRetryAfter(resp.headers.get('retry-after'));
-        const waitMs = retryAfter ?? backoffMs * Math.pow(2, attempt);
-        await sleep(waitMs);
-        attempt++;
-        continue;
-      }
-
-      return resp;
     } catch (e) {
-      lastErr = e;
+      const timedOut = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+      const err = new DiscordError(timedOut ? 'timeout' : 'transport', `${method} ${url}: ${e && e.message}`, { isWrite });
       // Don't resend a write on a transport error/timeout — it may have committed.
-      if (isWrite || attempt === retries) break;
-      await sleep(backoffMs * Math.pow(2, attempt));
-      attempt++;
+      if (isWrite || failures >= retries) throw err;
+      await sleep(backoffMs * Math.pow(2, failures));
+      failures++;
+      continue;
     }
+
+    if (resp.status === 429) {
+      const body = await resp.text().catch(() => '');
+      const retryAfterMs = parseRetryAfterHeader(resp.headers.get('retry-after')) ?? parseRetryAfterBody(body);
+      const waitMs = Math.max(retryAfterMs ?? backoffMs * Math.pow(2, rateLimited), RATE_LIMIT_MIN_WAIT_MS);
+      rateLimited++;
+      const remaining = deadlineMs - (Date.now() - started);
+      if (rateLimited >= RATE_LIMIT_MAX_ATTEMPTS || waitMs > remaining) {
+        throw new DiscordError('rate_limited', `HTTP 429 ${url} body=${body.slice(0, 200)}`, {
+          status: 429, retryAfterMs: retryAfterMs ?? waitMs, isWrite,
+        });
+      }
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (resp.status >= 500) {
+      const body = await resp.text().catch(() => '');
+      const err = new DiscordError('upstream', `HTTP ${resp.status} ${url} body=${body.slice(0, 200)}`, { status: resp.status, isWrite });
+      if (isWrite || failures >= retries) throw err;
+      await sleep(backoffMs * Math.pow(2, failures));
+      failures++;
+      continue;
+    }
+
+    return resp;
   }
-  throw lastErr || new Error('fetchWithRetries failed');
 }
 
+// Maps a failed relay call to a status the caller can act on: 429 (resend after
+// retry_after), 502/504 (Discord failed; a write may already have posted, so do
+// not blindly resend), 500 (the relay itself broke).
+function sendRelayError(res, route, e, extra = {}) {
+  console.error(`${ts()} ${route} relay error:`, e);
+  if (e instanceof DiscordError) {
+    if (e.kind === 'rate_limited') {
+      const secs = (e.retryAfterMs ?? 1000) / 1000;
+      res.set('Retry-After', String(Math.max(1, Math.ceil(secs))));
+      return res.status(429).json({
+        ...extra,
+        error: 'rate_limited',
+        retry_after: secs,
+        ...(e.isWrite ? { may_have_posted: false } : {}),
+      });
+    }
+    const timedOut = e.kind === 'timeout';
+    return res.status(timedOut ? 504 : 502).json({
+      ...extra,
+      error: timedOut ? 'discord_timeout' : 'discord_unavailable',
+      discord_status: e.status,
+      ...(e.isWrite ? { may_have_posted: true } : {}),
+      detail: e.message,
+    });
+  }
+  return res.status(500).json({ ...extra, error: 'relay_error', detail: String(e) });
+}
+
+// Discord ids are snowflakes. Checking the shape keeps a caller-supplied `..`
+// from walking the request up the Discord API path.
+const SNOWFLAKE = /^\d{17,20}$/;
+function isSnowflake(v) {
+  return typeof v === 'string' && SNOWFLAKE.test(v);
+}
+// Returns the name of the first field that is present but not a snowflake.
+function firstBadId(fields) {
+  for (const [name, v] of Object.entries(fields)) {
+    if (v !== undefined && !isSnowflake(v)) return name;
+  }
+  return null;
+}
+function rejectBadId(res, field, extra = {}) {
+  return res.status(400).json({ ...extra, error: 'invalid_id', field });
+}
+function isDotSegment(v) {
+  return /^\.+$/.test(String(v));
+}
 
 // Truncate to `max` chars without splitting a surrogate pair — a 4-byte emoji
 // straddling the cut would otherwise become a lone surrogate and render as "�"
@@ -290,8 +374,7 @@ app.get('/whoami', requireAuth, async (_req, res) => {
     const text = await r.text();
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} GET /whoami error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'GET /whoami', e);
   }
 });
 
@@ -300,6 +383,8 @@ app.get('/messages', requireAuth, async (req, res) => {
   try {
     const { channelId, after, around, limit } = req.query;
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
+    const bad = firstBadId({ channelId, after, around });
+    if (bad) return rejectBadId(res, bad);
 
     let query;
     if (around) query = `?around=${encodeURIComponent(around)}${limit ? `&limit=${encodeURIComponent(limit)}` : ''}`;
@@ -314,8 +399,7 @@ app.get('/messages', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} GET /messages relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'GET /messages', e);
   }
 });
 
@@ -324,6 +408,8 @@ app.get('/message/:channelId/:messageId', requireAuth, async (req, res) => {
   try {
     const { channelId, messageId } = req.params;
     if (!channelId || !messageId) return res.status(400).json({ error: 'channelId and messageId required' });
+    const bad = firstBadId({ channelId, messageId });
+    if (bad) return rejectBadId(res, bad);
 
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`;
     const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
@@ -333,8 +419,7 @@ app.get('/message/:channelId/:messageId', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} GET /message relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'GET /message', e);
   }
 });
 
@@ -343,6 +428,7 @@ app.get('/channel/:channelId', requireAuth, async (req, res) => {
   try {
     const { channelId } = req.params;
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
+    if (!isSnowflake(channelId)) return rejectBadId(res, 'channelId');
 
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}`;
     const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
@@ -352,18 +438,32 @@ app.get('/channel/:channelId', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} GET /channel relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'GET /channel', e);
   }
 });
 
 // List reactors (with role enrichment)
+const REACTIONS_PAGE = 100;
+const REACTIONS_MAX = 1000;
+const ROLE_LOOKUP_CONCURRENCY = 5;
+
+async function mapInBatches(items, size, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(...await Promise.all(items.slice(i, i + size).map(fn)));
+  }
+  return out;
+}
+
 app.get('/reactions', requireAuth, async (req, res) => {
   try {
     const { channelId, messageId, emoji } = req.query;
     if (!channelId || !messageId || !emoji) {
       return res.status(400).json({ error: 'missing channelId/messageId/emoji' });
     }
+    const bad = firstBadId({ channelId, messageId });
+    if (bad) return rejectBadId(res, bad);
+    if (isDotSegment(emoji)) return res.status(400).json({ error: 'invalid emoji' });
 
     // 1) Determine guild (if any)
     const chInfo = await getChannelInfo(channelId).catch(() => null);
@@ -387,34 +487,40 @@ app.get('/reactions', requireAuth, async (req, res) => {
     }
     const emojiSeg = encodeURIComponent(buildEmojiPathSegment({ name: emojiName, id: emojiId }));
 
-    // 3) Discord: list users who reacted
-    const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions/${emojiSeg}?limit=100`;
-    const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 3, backoffMs: 600 });
-
-    if (!r.ok) {
-      const body = await r.text();
-      return res.status(r.status).send(body);
-    }
-    const users = await r.json();
-
-    // 4) Enrich with roles
-    const out = [];
-    for (const u of users) {
-      let roles = [];
-      if (guildId) {
-        roles = await getGuildMemberRoles(guildId, u.id).catch(() => []);
+    // 3) Discord: list users who reacted, one page of 100 at a time
+    const base = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions/${emojiSeg}`;
+    const users = [];
+    let after = null;
+    let truncated = false;
+    for (;;) {
+      const url = `${base}?limit=${REACTIONS_PAGE}${after ? `&after=${encodeURIComponent(after)}` : ''}`;
+      const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 3, backoffMs: 600 });
+      if (!r.ok) {
+        const body = await r.text();
+        return res.status(r.status).send(body);
       }
-      out.push({
-        id: u.id,
-        username: u.username,
-        displayName: u.global_name || u.username,
-        roles,
-      });
+      const page = await r.json();
+      if (!Array.isArray(page) || page.length === 0) break;
+      users.push(...page);
+      if (page.length < REACTIONS_PAGE) break;
+      if (users.length >= REACTIONS_MAX) { truncated = true; break; }
+      after = page[page.length - 1].id;
     }
+    if (truncated) {
+      console.warn(`${ts()} GET /reactions stopped at ${users.length} reactors`, { channelId, messageId });
+      res.set('X-Relay-Truncated', 'true');
+    }
+
+    // 4) Enrich with roles, a few lookups at a time
+    const out = await mapInBatches(users, ROLE_LOOKUP_CONCURRENCY, async (u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.global_name || u.username,
+      roles: guildId ? await getGuildMemberRoles(guildId, u.id).catch(() => []) : [],
+    }));
     return res.json(out);
   } catch (e) {
-    console.error(`${ts()} GET /reactions relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'GET /reactions', e);
   }
 });
 
@@ -437,6 +543,11 @@ app.post('/reply', requireAuth, async (req, res) => {
   try {
     const { channelId, content, embeds, referenceMessageId, allowed_mentions, components } = req.body || {};
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
+    const bad = firstBadId({ channelId, referenceMessageId: referenceMessageId || undefined });
+    if (bad) return rejectBadId(res, bad);
+    if (content !== undefined && content !== null && typeof content !== 'string') {
+      return res.status(400).json({ error: 'content must be a string' });
+    }
     if (allowed_mentions && !mentionsAllowed(req.caller, allowed_mentions)) {
       return res.status(403).json({ error: 'mention_not_allowed', caller: req.caller && req.caller.id });
     }
@@ -473,8 +584,7 @@ app.post('/reply', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} POST /reply relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'POST /reply', e);
   }
 });
 
@@ -506,6 +616,8 @@ app.post('/thread', requireAuth, async (req, res) => {
     if (!channelId || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'channelId and name required' });
     }
+    const bad = firstBadId({ channelId, messageId: messageId || undefined });
+    if (bad) return rejectBadId(res, bad);
     if (autoArchiveDuration !== undefined && !THREAD_ARCHIVE_MINUTES.has(Number(autoArchiveDuration))) {
       return res.status(400).json({ error: 'autoArchiveDuration must be one of 60, 1440, 4320, 10080' });
     }
@@ -539,8 +651,7 @@ app.post('/thread', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} POST /thread relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'POST /thread', e);
   }
 });
 
@@ -551,6 +662,9 @@ app.post('/react', requireAuth, async (req, res) => {
     if (!channelId || !messageId || !emoji) {
       return res.status(400).json({ error: 'channelId, messageId and emoji are required' });
     }
+    const bad = firstBadId({ channelId, messageId });
+    if (bad) return rejectBadId(res, bad);
+    if (isDotSegment(emoji)) return res.status(400).json({ error: 'invalid emoji' });
     const emojiParam = encodeURIComponent(String(emoji)); // unicode or "name:id"
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions/${emojiParam}/@me`;
     const r = await fetchWithRetries(url, { method: 'PUT', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
@@ -561,8 +675,7 @@ app.post('/react', requireAuth, async (req, res) => {
     }
     res.status(204).send();
   } catch (e) {
-    console.error(`${ts()} POST /react relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'POST /react', e);
   }
 });
 
@@ -570,9 +683,10 @@ app.post('/react', requireAuth, async (req, res) => {
 app.post('/dm', requireAuth, async (req, res) => {
   try {
     const { userId, content } = req.body || {};
-    if (!userId || !content) {
+    if (!userId || typeof content !== 'string' || !content) {
       return res.status(400).json({ ok: false, error: 'userId and content required' });
     }
+    if (!isSnowflake(userId)) return rejectBadId(res, 'userId', { ok: false });
 
     // 1) Create or reuse DM channel
     const chResp = await fetchWithRetries(
@@ -604,8 +718,7 @@ app.post('/dm', requireAuth, async (req, res) => {
     try { message = JSON.parse(msgText); } catch {}
     return res.status(200).json({ ok: true, id: message.id || null, channelId: dmChan.id || null });
   } catch (e) {
-    console.error(`${ts()} POST /dm relay error:`, e);
-    return res.status(500).json({ ok: false, error: String(e) });
+    return sendRelayError(res, 'POST /dm', e, { ok: false });
   }
 });
 
@@ -617,6 +730,8 @@ app.post('/edit', requireAuth, async (req, res) => {
     if (!channelId || !messageId) {
       return res.status(400).json({ error: 'channelId and messageId required' });
     }
+    const bad = firstBadId({ channelId, messageId });
+    if (bad) return rejectBadId(res, bad);
     if (typeof content !== 'string' && !(Array.isArray(embeds) && embeds.length)) {
       return res.status(400).json({ error: 'nothing to edit (need content or embeds)' });
     }
@@ -654,8 +769,7 @@ app.post('/edit', requireAuth, async (req, res) => {
     }
     res.status(r.status).type('application/json').send(text);
   } catch (e) {
-    console.error(`${ts()} POST /edit relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'POST /edit', e);
   }
 });
 
@@ -665,6 +779,8 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
   try {
     const { channelId, messageId } = req.params;
     if (!channelId || !messageId) return res.status(400).json({ error: 'channelId and messageId required' });
+    const bad = firstBadId({ channelId, messageId });
+    if (bad) return rejectBadId(res, bad);
 
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`;
     const r = await fetchWithRetries(url, { method: 'DELETE', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
@@ -672,8 +788,7 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
     // Success is 204
     res.status(r.status).type('application/json').send(text || '{}');
   } catch (e) {
-    console.error(`${ts()} DELETE /delete relay error:`, e);
-    res.status(500).json({ error: 'relay_error', detail: String(e) });
+    sendRelayError(res, 'DELETE /delete', e);
   }
 });
 
@@ -682,9 +797,15 @@ app.get('/', (_req, res) => res.status(200).send(`relay ok @ ${nowIso()}`));
 
 // Start (skipped when required as a module, e.g. by tests)
 if (require.main === module) {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`${ts()} relay listening on :${PORT}`);
+  });
+  // As PID 1 node gets no default SIGTERM action, so Cloud Run would wait out
+  // its grace period and SIGKILL; finish in-flight requests and exit instead.
+  process.on('SIGTERM', () => {
+    console.log(`${ts()} SIGTERM, draining`);
+    server.close(() => process.exit(0));
   });
 }
 
-module.exports = { app, requireAuth, secretsMatch, mentionsAllowed };
+module.exports = { app, requireAuth, secretsMatch, mentionsAllowed, fetchWithRetries, DiscordError, isSnowflake };

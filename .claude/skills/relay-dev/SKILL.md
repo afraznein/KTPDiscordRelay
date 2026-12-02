@@ -56,10 +56,17 @@ KTPInfrastructure monitors, Apps Script score bots, KTPAdminBot. Therefore:
    exported; exercise the changed endpoint with curl before any deploy.
 
 ## Deploy (gcloud is WSL-only on this box)
-`gcloud` does not exist in Windows PATH here — run it inside WSL:
+`gcloud` does not exist in Windows PATH here — run it inside WSL. Deploy from a
+clean detached worktree at `origin/main` on `C:`, never from the shared checkout:
+`--source .` uploads the directory, so the image is whatever sits there, not the
+commit.
 ```bash
-wsl bash -c "cd '/mnt/n/Nein_/KTP Git Projects/KTPDiscordRelay' && gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot"
+git -C "N:/Nein_/KTP Git Projects/KTPDiscordRelay" fetch origin
+git -C "N:/Nein_/KTP Git Projects/KTPDiscordRelay" worktree add --detach C:/ktp-wt-relay-deploy origin/main
+wsl bash -c "cd /mnt/c/ktp-wt-relay-deploy && gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot"
+git -C "N:/Nein_/KTP Git Projects/KTPDiscordRelay" worktree remove C:/ktp-wt-relay-deploy
 ```
+Record the commit SHA you deployed beside the revision id in the CHANGELOG.
 If auth is needed, `gcloud auth login` is interactive — have the operator run it
 (the `!` prefix in the prompt runs commands in-session), or use the FIFO
 technique noted in memory `gcloud-wsl-relay-deploy`.

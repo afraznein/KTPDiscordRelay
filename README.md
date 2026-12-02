@@ -1,6 +1,6 @@
 # KTP Discord Relay
 
-**Version 1.2.0** | HTTP relay service for KTP competitive infrastructure to Discord API
+**Version 1.3.0** | HTTP relay service for KTP competitive infrastructure to Discord API
 
 A Node.js/Express HTTP relay that forwards requests from KTP services to the Discord API V10. Stateless proxy deployed on Google Cloud Run that handles authentication, retry logic, and rate limiting.
 
@@ -74,6 +74,21 @@ All authenticated endpoints require `X-Relay-Auth` header.
 | `GET /reactions` | Yes | List reactors with role enrichment |
 | `GET /channel/:channelId` | Yes | Get channel info |
 
+### Error responses
+
+| Status | Body | Meaning |
+|--------|------|---------|
+| `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). Nothing was sent to Discord. |
+| `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
+| `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window. Nothing was posted; resend after `retry_after` seconds. |
+| `502` | `{error: 'discord_unavailable', discord_status, may_have_posted}` | Discord answered 5xx. On a write `may_have_posted` is `true`: check before resending, or you may post twice. |
+| `504` | `{error: 'discord_timeout', discord_status: null, may_have_posted}` | Discord did not answer within 10s. Same rule as 502 for writes. |
+| `500` | `{error: 'relay_error'}` | The relay itself failed. |
+
+`/dm` keeps `ok: false` in every error body. Discord's own 4xx answers are passed through unchanged.
+
+`GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there.
+
 ---
 
 ## Configuration
@@ -129,11 +144,21 @@ gcloud run deploy discord-relay \
 
 ### Update
 
-Env vars carry over between revisions — no need to re-set them:
+Deploy from a clean, detached worktree at `origin/main`, never from a working
+checkout: `--source .` uploads whatever sits in the directory, so the image is
+the directory, not the commit. Env vars carry over between revisions — no need
+to re-set them:
 
 ```bash
+git fetch origin
+git worktree add --detach ../relay-deploy origin/main
+cd ../relay-deploy
 gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot
+cd - && git worktree remove ../relay-deploy
 ```
+
+`.gcloudignore` and `.dockerignore` keep `.env*`, `.claude/`, `.github/` and
+`test/` out of the upload and the image. The container runs as the `node` user.
 
 ### Logs
 
@@ -145,8 +170,8 @@ gcloud beta run services logs tail discord-relay --region us-central1 --project 
 
 ## Key Design Decisions
 
-- **Stateless** - Each request is independent, scales to zero
-- **Retry with backoff** - Honors Discord `Retry-After` headers, exponential backoff, capped at 60s. `429` retries on every method; a 5xx or transport error on a write (`POST`/`PATCH`) is terminal and surfaced, never resent — the write may already have committed. Each outbound request carries a 10s timeout.
+- **Stateless** - Each request is independent. The service runs with `--min-instances=1`, so it does not scale to zero (see `CLAUDE.md` for why).
+- **Retry with backoff** - A `429` is resent on every method, honouring Discord's `Retry-After` (header or body `retry_after`), until 30s have passed since the first attempt; a wait that would run past that ends the request at once with a `429` to the caller. A 5xx or transport error on a write (`POST`/`PATCH`) is terminal and surfaced, never resent — the write may already have committed. Reads retry those with exponential backoff. Each outbound request carries a 10s timeout.
 - **Mentions stripped by default** - outgoing messages default to `allowed_mentions: { parse: [] }`; callers may pass an explicit `allowed_mentions` on `POST /reply` or `POST /edit` to opt in (used by the crash reporter, perf rollup, fleet health, and admin-bot verdict embeds). `/dm` sends none.
 - **Per-caller identity + ping scoping (DR5/DR4)** - `RELAY_KEYS_JSON` lets each caller carry its own secret and its own allowlist of role/user IDs; `requireAuth` sets `req.caller` from whichever key matched, and `POST /reply` / `POST /edit` reject an `allowed_mentions` that names an ID outside that caller's list (403, before the request ever reaches Discord) — including a `parse:["everyone"|"roles"|"users"]` attempt to sidestep the list. A caller still authenticating via `RELAY_SHARED_SECRET` (or `RELAY_LEGACY_SECRET` during a rotation window) is a "wildcard" caller and keeps the unrestricted passthrough above — that grandfathers today's crashreporter `@everyone`, perf-rollup/fleet-health pings and AdminBot until each is issued its own key. Every authenticated request logs `caller.id`.
 - **Interactive components passthrough** - `POST /reply` forwards an optional `components` array (action rows with buttons/selects); this is what delivers the KTPAdminBot Acknowledge button. The relay only delivers the component — KTPAdminBot handles the resulting interactions on its own gateway.

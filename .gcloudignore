@@ -1,0 +1,12 @@
+# Without this file gcloud derives one from .gitignore, which still uploads
+# untracked files such as a stray .env. Deploy from a clean worktree as well.
+.gcloudignore
+.git
+.gitignore
+.github/
+.claude/
+node_modules/
+test/
+.env
+.env.*
+*.log
