@@ -2,10 +2,11 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
-## [1.3.0] - UNRELEASED
+## [1.3.0] - 2026-12-02
 
-Not deployed. Needs a new Cloud Run revision of `discord-relay`, built from a
-clean worktree at the merge commit; record that SHA beside the revision id here.
+Deployed 2026-12-02 as Cloud Run revision `discord-relay-00042-j7z`, built from a
+clean detached worktree at `b7a147c`. The previous revision, `00041-qll`, is the
+rollback target.
 
 ### Fixed
 - **A Discord `429` is resent until a 30s window closes, not twice.** A burst from

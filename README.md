@@ -6,11 +6,8 @@ A Node.js/Express HTTP relay that forwards requests from KTP services to the Dis
 
 Part of the [KTP Competitive Infrastructure](https://github.com/afraznein).
 
-> ⚠️ **This README describes `main`, which is ahead of production.** 1.3.0 (the 30s `429`
-> window, the `502`/`504` error bodies, id validation, `/reactions` paging) is merged but has
-> not been deployed to Cloud Run yet. Until a new revision ships, callers get the 1.2.0
-> behaviour — a long `429` burst can still end as `500`, and the error table below does not
-> apply. [CHANGELOG.md](CHANGELOG.md) records which version is deployed.
+> 1.3.0 is deployed (Cloud Run revision `00042-j7z`, 2026-12-02). [CHANGELOG.md](CHANGELOG.md)
+> records which commit each revision was built from.
 
 ---
 

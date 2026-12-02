@@ -49,9 +49,8 @@ gcloud run deploy discord-relay --source . --region us-central1 --project ktp-sc
 ```
 The full sequence is in the `relay-dev` skill.
 
-⚠️ **1.3.0 is merged but NOT deployed.** `main` carries the 30s `429` window, the `502`/`504` bodies,
-id validation and `/reactions` paging; the serving revision predates them. Until a new revision ships,
-read caller behaviour from CHANGELOG 1.2.0, not from `server.js` on `main`.
+1.3.0 is deployed (revision `00042-j7z`, from `b7a147c`, 2026-12-02), so `server.js` on `main` describes
+what callers get. CHANGELOG records the commit behind each revision.
 
 ⚠️ **The service runs with `--min-instances=1`** (since revision `00041-qll`, 2026-09-29). With scale-to-zero, the first
 burst after 15–20 minutes of fleet-wide quiet hit a cold container, and the plugins' 3 s `/health` prewarm timed out on
