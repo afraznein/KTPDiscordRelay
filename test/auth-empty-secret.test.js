@@ -56,7 +56,7 @@ test('an empty secret in RELAY_KEYS_JSON authenticates nobody', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 401);
     assert.equal(discordCalls.length, 0);
@@ -67,7 +67,7 @@ test('an empty secret in RELAY_KEYS_JSON authenticates nobody', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': '' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 401);
     assert.equal(discordCalls.length, 0);
@@ -80,7 +80,7 @@ test('an empty secret in RELAY_KEYS_JSON authenticates nobody', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { roles: ['1111111111'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { roles: ['1111111111'] } }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);
@@ -92,7 +92,7 @@ test('an empty secret in RELAY_KEYS_JSON authenticates nobody', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'wildcard-secret-for-tests' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);

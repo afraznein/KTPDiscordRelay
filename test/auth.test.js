@@ -48,7 +48,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 401);
   });
@@ -57,7 +57,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'not-a-real-secret' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 401);
   });
@@ -67,7 +67,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { roles: ['1111111111'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { roles: ['1111111111'] } }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);
@@ -82,7 +82,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { roles: ['2222222222'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { roles: ['2222222222'] } }),
     });
     assert.equal(r.status, 403);
     assert.equal(discordCalls.length, 0);
@@ -93,7 +93,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
     });
     assert.equal(r.status, 403);
     assert.equal(discordCalls.length, 0);
@@ -104,7 +104,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi' }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);
@@ -115,7 +115,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'wildcard-secret-for-tests' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);
@@ -126,7 +126,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/reply`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'legacy-secret-for-tests' },
-      body: JSON.stringify({ channelId: '999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', content: 'hi', allowed_mentions: { parse: ['everyone'] } }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);
@@ -137,7 +137,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/edit`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'scoped-secret-1' },
-      body: JSON.stringify({ channelId: '999', messageId: '888', content: 'hi', allowed_mentions: { roles: ['9999999999'] } }),
+      body: JSON.stringify({ channelId: '100000000000000999', messageId: '100000000000000888', content: 'hi', allowed_mentions: { roles: ['9999999999'] } }),
     });
     assert.equal(r.status, 403);
     assert.equal(discordCalls.length, 0);
@@ -148,7 +148,7 @@ test('DR5/DR4 per-caller identity + ping scoping', async (t) => {
     const r = await originalFetch(`${base}/edit`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Relay-Auth': 'wildcard-secret-for-tests' },
-      body: JSON.stringify({ channelId: '999', messageId: '888', content: 'hi' }),
+      body: JSON.stringify({ channelId: '100000000000000999', messageId: '100000000000000888', content: 'hi' }),
     });
     assert.equal(r.status, 200);
     assert.equal(discordCalls.length, 1);

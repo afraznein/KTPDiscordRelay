@@ -2,11 +2,59 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
-## [1.2.0] - UNRELEASED
+## [1.3.0] - UNRELEASED
 
-> This entry read `2026-08-25` in an earlier revision, i.e. as shipped. It is not.
-> Production runs **1.1.1**. Give this a real date and the serving Cloud Run
-> revision when it deploys, matching the form the 1.1.1 entry below uses.
+Not deployed. Needs a new Cloud Run revision of `discord-relay`, built from a
+clean worktree at the merge commit; record that SHA beside the revision id here.
+
+### Fixed
+- **A Discord `429` is resent until a 30s window closes, not twice.** A burst from
+  the whole fleet to one channel could 429 the same request three times, and the
+  message was then lost as a `500`. A `429` is rejected before Discord processes
+  it, so it is safe to resend on every method; the wait honours `Retry-After`
+  (header, or `retry_after` in the body). When the next wait would run past the
+  window the caller gets **`429`** with `retry_after` and a `Retry-After` header,
+  instead of `500`.
+- **A Discord 5xx or timeout comes back as `502` or `504`, not `500`.** The body
+  carries `discord_status` and, on a write, `may_have_posted: true`, so a caller
+  can tell "Discord may already have posted this" from a relay fault. Writes are
+  still never resent on a 5xx or timeout. `500 relay_error` now means the relay
+  itself failed.
+- **`GET /reactions` pages past 100 reactors** (up to 1,000, with
+  `X-Relay-Truncated: true` when it stops there), and looks up roles five at a
+  time instead of one after another.
+- **Ids are checked before they reach the Discord URL.** Every channel, message,
+  user and reference id must be a 17–20 digit string; anything else is `400
+  {error: 'invalid_id', field}` and nothing is sent. A `..` could otherwise move
+  the request up the Discord API path. `content` on `/reply` and `/dm` must be a
+  string, and an emoji of only dots is refused.
+- The server handles `SIGTERM` and drains instead of waiting to be killed.
+
+### Changed
+- The outbound User-Agent reads the version from `package.json`.
+- The image runs as the `node` user and starts `node server.js` directly.
+  `.dockerignore` now leaves out `.env*`, `.claude/`, `.github/` and `test/`, and a
+  new `.gcloudignore` keeps the same out of the upload.
+- Deploy instructions (README, `CLAUDE.md`, `relay-dev` skill) now deploy from a
+  clean detached worktree at `origin/main`, never from a working checkout.
+
+### Documentation
+- README: an error-response table; the retry bullet describes the 30s window;
+  "scales to zero" corrected (the service runs with `--min-instances=1`).
+- `CLAUDE.md`: the endpoint table lists every route.
+
+### Tests
+- `test/discord-errors.test.js`: 429-then-200, 429 past the window, 500 on a POST
+  sent exactly once, a POST timeout, 500 on a GET retried, id and content
+  validation, and `/reactions` paging, all against a stubbed `fetch`.
+
+## [1.2.0] - UNRELEASED (very probably serving since revision `discord-relay-00040`)
+
+> Revision `00040` (2026-09-04) was a code deploy, and the last `server.js`
+> change before it is `89a4f5f` (2026-09-03, `POST /thread`), so 00040 very
+> probably carries this release. Nothing yet ties the image digest to a commit,
+> so the date stays open until someone checks it. Revision `00041-qll`
+> (2026-09-29) is config-only: `--min-instances=1` on the 00040 image.
 
 ### Added
 - **DR5/DR4 — per-caller identity + ping-scoping.** `RELAY_KEYS_JSON` (JSON

@@ -12,4 +12,6 @@ COPY . .
 ENV NODE_ENV=production
 ENV PORT=8080
 EXPOSE 8080
-CMD ["npm", "start"]
+USER node
+# node directly, not through npm, so Cloud Run's SIGTERM reaches the server.
+CMD ["node", "server.js"]

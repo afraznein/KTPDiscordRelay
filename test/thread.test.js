@@ -51,17 +51,17 @@ test('POST /thread', async (t) => {
 
   await t.test('no auth header -> 401, never reaches Discord', async () => {
     discordCalls = [];
-    const r = await post({ channelId: '999', name: 'S10 Silver SEC Stunna STEAM_0:1:1' }, null);
+    const r = await post({ channelId: '100000000000000999', name: 'S10 Silver SEC Stunna STEAM_0:1:1' }, null);
     assert.equal(r.status, 401);
     assert.equal(discordCalls.length, 0);
   });
 
   await t.test('a channel thread goes to /channels/{c}/threads as a public thread', async () => {
     discordCalls = [];
-    const r = await post({ channelId: '999', name: 'S10 Silver SEC Stunna STEAM_0:1:1', autoArchiveDuration: 4320 });
+    const r = await post({ channelId: '100000000000000999', name: 'S10 Silver SEC Stunna STEAM_0:1:1', autoArchiveDuration: 4320 });
     assert.equal(r.status, 201);
     assert.equal(discordCalls.length, 1);
-    assert.match(discordCalls[0].url, /\/channels\/999\/threads$/);
+    assert.match(discordCalls[0].url, /\/channels\/100000000000000999\/threads$/);
     assert.deepEqual(discordCalls[0].body, {
       name: 'S10 Silver SEC Stunna STEAM_0:1:1',
       auto_archive_duration: 4320,
@@ -74,30 +74,30 @@ test('POST /thread', async (t) => {
 
   await t.test('a message thread goes to /channels/{c}/messages/{m}/threads and sends no type', async () => {
     discordCalls = [];
-    const r = await post({ channelId: '999', messageId: '555', name: 'from a message' });
+    const r = await post({ channelId: '100000000000000999', messageId: '100000000000000555', name: 'from a message' });
     assert.equal(r.status, 201);
-    assert.match(discordCalls[0].url, /\/channels\/999\/messages\/555\/threads$/);
+    assert.match(discordCalls[0].url, /\/channels\/100000000000000999\/messages\/100000000000000555\/threads$/);
     assert.deepEqual(discordCalls[0].body, { name: 'from a message' });
   });
 
   await t.test('missing name or channelId -> 400, never reaches Discord', async () => {
     discordCalls = [];
-    assert.equal((await post({ channelId: '999' })).status, 400);
+    assert.equal((await post({ channelId: '100000000000000999' })).status, 400);
     assert.equal((await post({ name: 'x' })).status, 400);
-    assert.equal((await post({ channelId: '999', name: '   ' })).status, 400);
+    assert.equal((await post({ channelId: '100000000000000999', name: '   ' })).status, 400);
     assert.equal(discordCalls.length, 0);
   });
 
   await t.test('an autoArchiveDuration Discord would reject is refused here', async () => {
     discordCalls = [];
-    const r = await post({ channelId: '999', name: 'x', autoArchiveDuration: 90 });
+    const r = await post({ channelId: '100000000000000999', name: 'x', autoArchiveDuration: 90 });
     assert.equal(r.status, 400);
     assert.equal(discordCalls.length, 0);
   });
 
   await t.test('the name is cut at 100 characters', async () => {
     discordCalls = [];
-    const r = await post({ channelId: '999', name: 'a'.repeat(150) });
+    const r = await post({ channelId: '100000000000000999', name: 'a'.repeat(150) });
     assert.equal(r.status, 201);
     assert.equal(discordCalls[0].body.name.length, 100);
   });

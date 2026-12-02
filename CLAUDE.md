@@ -41,10 +41,12 @@ npm start
 ## Deployment
 Deployed to Google Cloud Run as service `discord-relay` in project
 `ktp-score-bot` (512Mi / concurrency 80 / timeout 300s). Env vars carry over
-between revisions:
+between revisions. Deploy from a clean detached worktree at `origin/main`, never
+from the shared checkout (the image is whatever is in the directory):
 ```bash
-gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot
+gcloud run deploy discord-relay --source . --region us-central1 --project ktp-score-bot   # run inside that worktree
 ```
+The full sequence is in the `relay-dev` skill.
 
 ⚠️ **The service runs with `--min-instances=1`** (since revision `00041-qll`, 2026-09-29). With scale-to-zero, the first
 burst after 15–20 minutes of fleet-wide quiet hit a cold container, and the plugins' 3 s `/health` prewarm timed out on
@@ -57,10 +59,18 @@ one always-on instance; rollback is `--min-instances=0`.
 |----------|-------------|
 | `POST /reply` | Send message to channel |
 | `POST /edit` | Edit existing message |
+| `POST /thread` | Create a thread on a channel or from a message |
+| `DELETE /delete/:channelId/:messageId` | Delete a message |
 | `POST /react` | Add reaction to message |
+| `GET /reactions` | List reactors with their roles |
 | `POST /dm` | Send direct message |
 | `GET /messages` | List channel messages |
-| `GET /health` | Health check |
+| `GET /message/:channelId/:messageId` | Get one message |
+| `GET /channel/:channelId` | Get channel info |
+| `GET /whoami` | Bot identity |
+| `GET /health` | Health check (no auth) |
+
+The full list, with the error statuses, is in README § API Endpoints.
 
 ## Environment Variables
 
@@ -92,7 +102,7 @@ log going quiet is what makes the window safe to close. With `RELAY_SHARED_SECRE
 unset, every authenticated endpoint 401s regardless of the legacy value.
 
 ## Version
-Current: v1.2.0
+Read it from `package.json`; the outbound User-Agent takes it from there too.
 
 ## SSH Access (for debugging/logs)
 
