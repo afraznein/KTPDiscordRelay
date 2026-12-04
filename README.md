@@ -51,6 +51,8 @@ Discord API V10
 
 All authenticated endpoints require `X-Relay-Auth` header.
 
+**Optional `X-Relay-Budget-Ms`** (whole milliseconds, capped at 30000): how long the caller will wait for an answer. When Discord rate-limits the request and the next wait would run past that budget, counted from when the relay received the request, the relay answers `429` with `Retry-After` straight away instead of holding the request. Send a value a little below your own HTTP timeout, so the answer arrives before you give up. Without the header the relay holds a rate-limited request for up to 30s, which suits fire-and-forget callers such as the fleet plugins. A value that is not a whole number is refused with `400 {error: 'invalid_budget'}`. A caller that retries should send it: otherwise it can time out while the relay is still waiting, and the relay then posts the message after the caller has already decided to resend.
+
 ### Health & Diagnostics
 
 | Endpoint | Auth | Description |
@@ -85,12 +87,15 @@ All authenticated endpoints require `X-Relay-Auth` header.
 |--------|------|---------|
 | `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. Nothing was sent to Discord. |
 | `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
-| `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window. Nothing was posted; resend after `retry_after` seconds. |
+| `400` | `{error: 'invalid_budget', field: 'X-Relay-Budget-Ms'}` | The budget header is not a whole number of milliseconds. |
+| `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window, or past the caller's `X-Relay-Budget-Ms`. Nothing was posted; resend after `retry_after` seconds. Without the budget header a caller whose timeout is under 30s usually gives up before this arrives. |
 | `502` | `{error: 'discord_unavailable', discord_status, may_have_posted}` | Discord answered 5xx. On a write `may_have_posted` is `true`: check before resending, or you may post twice. |
 | `504` | `{error: 'discord_timeout', discord_status: null, may_have_posted}` | Discord did not answer within 10s. Same rule as 502 for writes. |
 | `500` | `{error: 'relay_error'}` | The relay itself failed. |
 
 `/dm` keeps `ok: false` in every error body. Discord's own 4xx answers are passed through unchanged.
+
+Every `400`, `401` and `403` the relay originates itself is logged as one line, `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] caller=...` (`caller=-` before authentication). Header values, including `X-Relay-Auth`, are never logged.
 
 `GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there.
 

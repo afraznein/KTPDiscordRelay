@@ -1,9 +1,45 @@
 // server.js — CommonJS, Cloud Run friendly
 // ---------- App ----------
 const express = require('express');
+const { AsyncLocalStorage } = require('async_hooks');
 const app = express();
 
+// One line per request the relay refuses itself. Discord's own 4xx are passed
+// through with res.send and already logged by the route, so only relay bodies
+// (res.json with an `error` string) are matched. Never logs a header value.
+const RELAY_REFUSAL_STATUSES = new Set([400, 401, 403]);
+app.use((req, res, next) => {
+  const sendJson = res.json.bind(res);
+  res.json = (body) => {
+    res.locals.relayBody = body;
+    return sendJson(body);
+  };
+  res.on('finish', () => {
+    const b = res.locals.relayBody;
+    if (!RELAY_REFUSAL_STATUSES.has(res.statusCode) || !b || typeof b.error !== 'string') return;
+    const field = typeof b.field === 'string' ? ` field=${b.field}` : '';
+    const caller = req.caller ? req.caller.id : '-';
+    console.warn(`[${ts()}] RELAY_REFUSED status=${res.statusCode} ${req.method} path=${req.path} reason=${JSON.stringify(b.error)}${field} caller=${caller}`);
+  });
+  next();
+});
+
 app.use(express.json());
+
+// A caller that times out before the rate-limit window closes says how long it
+// will wait, so a long 429 hold becomes a 429 it can still receive. No header
+// keeps the full window, which the fire-and-forget fleet plugins rely on.
+const RELAY_BUDGET_HEADER = 'X-Relay-Budget-Ms';
+const requestBudget = new AsyncLocalStorage();
+app.use((req, res, next) => {
+  const raw = req.header(RELAY_BUDGET_HEADER);
+  if (raw === undefined) return next();
+  if (!/^\d{1,9}$/.test(raw.trim())) {
+    return res.status(400).json({ error: 'invalid_budget', field: RELAY_BUDGET_HEADER });
+  }
+  const budgetMs = Math.min(Number(raw.trim()), RATE_LIMIT_DEADLINE_MS);
+  return requestBudget.run({ deadlineAt: Date.now() + budgetMs }, next);
+});
 
 // ---------- Constants / ENV ----------
 const DISCORD_API = 'https://discord.com/api/v10';
@@ -222,7 +258,11 @@ async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 60
       const retryAfterMs = parseRetryAfterHeader(resp.headers.get('retry-after')) ?? parseRetryAfterBody(body);
       const waitMs = Math.max(retryAfterMs ?? backoffMs * Math.pow(2, rateLimited), RATE_LIMIT_MIN_WAIT_MS);
       rateLimited++;
-      const remaining = deadlineMs - (Date.now() - started);
+      const budget = requestBudget.getStore();
+      const remaining = Math.min(
+        deadlineMs - (Date.now() - started),
+        budget ? budget.deadlineAt - Date.now() : Infinity,
+      );
       if (rateLimited >= RATE_LIMIT_MAX_ATTEMPTS || waitMs > remaining) {
         throw new DiscordError('rate_limited', `HTTP 429 ${url} body=${body.slice(0, 200)}`, {
           status: 429, retryAfterMs: retryAfterMs ?? waitMs, isWrite,

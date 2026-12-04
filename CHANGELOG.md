@@ -2,6 +2,24 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
+## [Unreleased]
+
+Not deployed. Needs a new Cloud Run revision of `discord-relay`; until then
+the live relay ignores the new header and keeps the 30s hold for everyone.
+
+### Added
+- **`X-Relay-Budget-Ms`: a caller can say how long it will wait.** When Discord
+  rate-limits a request and the next wait would pass that budget, the relay
+  answers `429` with `Retry-After` at once instead of holding the request for up
+  to 30s. A caller that retries used to time out while the relay was still
+  waiting, the relay then posted anyway, and the caller's resend posted a
+  second copy. The default (no header) is unchanged, so the fleet plugins keep
+  the long hold.
+- **The relay logs the requests it refuses.** Every `400`, `401` and `403` it
+  originates writes one `RELAY_REFUSED` line with status, method, path, reason,
+  field and caller id. A wrong channel id or a stale secret on one host
+  previously left no trace except `AUTH_OK` (or nothing, for a `401`).
+
 ## [1.3.0] - 2026-12-02
 
 Deployed 2026-12-02 as Cloud Run revision `discord-relay-00042-j7z`, built from a
