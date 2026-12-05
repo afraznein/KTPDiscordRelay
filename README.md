@@ -87,19 +87,40 @@ All authenticated endpoints require `X-Relay-Auth` header.
 
 ### Error responses
 
+Every response carries `X-Relay-Origin`. Rows below are the answers the relay produces itself (`X-Relay-Origin: relay`). Anything else, including every Discord `4xx` and a Discord `2xx`, is Discord's own status and body passed through unchanged (`X-Relay-Origin: discord`). The one exception is `/dm`, which keeps Discord's status but wraps the body as `{ok: false, step, body}`.
+
+**Refused before anything reaches Discord.** These come back at once, so every caller receives them.
+
 | Status | Body | Meaning |
 |--------|------|---------|
-| `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. Nothing was sent to Discord. |
+| `401` | `{error: 'unauthorized'}` | `X-Relay-Auth` is missing or wrong, or the relay has no `RELAY_SHARED_SECRET` set. A `401` with `X-Relay-Origin: discord` is different: the relay's bot token was refused. |
+| `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. |
+| `400` | `{error: 'channelId required'}`, `{error: 'channelId and messageId required'}`, `{error: 'channelId and name required'}`, `{error: 'channelId, messageId and emoji are required'}`, `{error: 'missing channelId/messageId/emoji'}` | A required field is missing (the wording depends on the route). |
 | `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
+| `400` | `{error: 'nothing to edit (need content or embeds)'}` | `/edit` with neither `content` nor `embeds`. |
+| `400` | `{error: 'invalid emoji'}` | `/react` or `/reactions` with an emoji made only of dots. |
+| `400` | `{error: 'autoArchiveDuration must be one of 60, 1440, 4320, 10080'}` | `/thread` with an archive duration Discord would refuse. |
 | `400` | `{error: 'invalid_budget', field: 'X-Relay-Budget-Ms'}` | The budget header is not a whole number of milliseconds. |
 | `400` | `{error: 'invalid_json'}` | The body is not valid JSON. Checked only after `X-Relay-Auth` passes, so an unauthenticated request gets `401` instead. |
 | `413` | `{error: 'payload_too_large'}` | The body is over 100 KB. |
-| `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window, or past the caller's `X-Relay-Budget-Ms`. Nothing was posted; resend after `retry_after` seconds. Without the budget header a caller whose timeout is under 30s usually gives up before this arrives. |
-| `502` | `{error: 'discord_unavailable', discord_status, may_have_posted}` | Discord answered 5xx. On a write `may_have_posted` is `true`: check before resending, or you may post twice. |
-| `504` | `{error: 'discord_timeout', discord_status: null, may_have_posted}` | Discord did not answer within 10s. Same rule as 502 for writes. |
-| `500` | `{error: 'relay_error'}` | The relay itself failed. |
+| `415` | `{error: 'unsupported_encoding'}` or `{error: 'unsupported_charset'}` | The body's `Content-Encoding` or charset cannot be read. |
+| `400` | `{error: 'invalid_body'}` | Any other body the relay could not read (for example, the upload was cut off). |
+| `403` | `{error: 'mention_not_allowed', caller}` | A caller with its own key asked to ping a role or user outside its allowlist (`/reply`, `/edit`). |
 
-`/dm` keeps `ok: false` in every error body. Discord's own 4xx answers are passed through unchanged.
+`/dm` adds `ok: false` to each of these, and its missing-field answer is `{ok: false, error: 'userId and content required'}`.
+
+**Discord failed or was slow.** These depend on Discord, so how soon they arrive matters: a caller that has already timed out never sees them.
+
+| Status | Body | Meaning | When it arrives |
+|--------|------|---------|-----------------|
+| `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window, past the caller's `X-Relay-Budget-Ms`, after a second `429` that carried no retry time, or while the relay was shutting down. Nothing was posted; resend after `retry_after` seconds. | At once when Discord's first `Retry-After` is already too long; otherwise after the relay has waited, up to 30s. Without `X-Relay-Budget-Ms` a caller with a shorter timeout is usually gone by then. With it, inside the budget. |
+| `502` | `{error: 'discord_unavailable', discord_status, may_have_posted?, outcome_unknown?}` | Discord answered 5xx (`discord_status` is that status), the connection failed (`discord_status: null`), or a `2xx` body the relay needed to parse was not JSON. On `POST`/`PATCH` `may_have_posted: true`: check before resending, or you may post twice. On `DELETE`/`PUT` `outcome_unknown: true`. | A write: at once, it is never resent. A read, `DELETE` or `PUT`: after up to two resends with 0.6s and 1.2s pauses. |
+| `504` | `{error: 'discord_timeout', discord_status, may_have_posted?, outcome_unknown?}` | Discord did not answer within 10s (`discord_status: null`), or sent its headers and then stalled on the body (`discord_status` is what it sent, e.g. `200`, so on a write the message has posted). Same rules as `502`. | A write: after 10s, so the fleet plugins (5s) and lan-web (6s) never see it and a 10s caller only just does. A read, `DELETE` or `PUT` is tried up to three times, so up to about 32s. |
+| `500` | `{error: 'relay_error'}` | The relay itself failed. `GET /health` also answers `500 {ok: false, error: 'Missing ...'}` when a required variable is unset. | At once. |
+
+`/dm` keeps `ok: false` in every error body and says which step failed: `step: 'create_dm_channel'` (no message can have been sent, so `may_have_posted: false`) or `step: 'send_dm'`. A DM channel Discord created without an id is `502 {ok: false, error: 'no dm channel id', step: 'create_dm_channel', may_have_posted: false}`.
+
+**Answers the relay rewrites.** A `DELETE` that was resent after a 5xx or timeout and then got `404` answers `204`, because the first attempt may have deleted it. `GET /reactions` answers `200` with `roles: null` and `X-Relay-Partial: true` for a reactor whose roles could not be read (below).
 
 Every request except a healthy `/health` or `/` is logged as one line when it finishes, `RELAY_REQ status=... <method> path=... ms=... origin=relay|discord caller=... source=... xff=...`. Every `400`, `401`, `403`, `413` and `415` the relay originates itself also logs `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] [len=...] caller=...` (`caller=-` before authentication; `len` is the length of a rejected id, never the id). Header values, including `X-Relay-Auth`, are never logged; `X-Relay-Source` and `X-Forwarded-For` are logged only after stripping every character a label or address cannot contain.
 
