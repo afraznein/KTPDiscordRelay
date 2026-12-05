@@ -103,7 +103,7 @@ All authenticated endpoints require `X-Relay-Auth` header.
 
 Every request except a healthy `/health` or `/` is logged as one line when it finishes, `RELAY_REQ status=... <method> path=... ms=... origin=relay|discord caller=... source=... xff=...`. Every `400`, `401`, `403`, `413` and `415` the relay originates itself also logs `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] [len=...] caller=...` (`caller=-` before authentication; `len` is the length of a rejected id, never the id). Header values, including `X-Relay-Auth`, are never logged; `X-Relay-Source` and `X-Forwarded-For` are logged only after stripping every character a label or address cannot contain.
 
-`GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there.
+`GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there. A reactor whose roles could not be looked up (the channel or member lookup failed or stayed rate-limited) has `roles: null`, not `[]`, and the response carries `X-Relay-Partial: true`; `[]` means the lookup worked and found no roles, or the user has left the guild.
 
 ---
 
