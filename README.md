@@ -51,6 +51,10 @@ Discord API V10
 
 All authenticated endpoints require `X-Relay-Auth` header.
 
+**Optional `X-Relay-Source`** (1–32 letters, digits, `.`, `_` or `-`, e.g. `ATL1`): names the sender in the relay's log. Every fleet host authenticates with the same secret, so without it a failed post in the log cannot be tied to a host. Anything outside that character set is logged as `source=invalid`.
+
+**Every response carries `X-Relay-Origin`**: `discord` when the status (and body) came from Discord, `relay` when the relay produced the answer itself. A `401` with `X-Relay-Origin: discord` means the bot token is bad; with `relay` it means your `X-Relay-Auth` is wrong. A response with no such header did not come from the relay at all (for example a Cloud Run platform error).
+
 **Optional `X-Relay-Budget-Ms`** (whole milliseconds, capped at 30000): how long the caller will wait for an answer. When Discord rate-limits the request and the next wait would run past that budget, counted from when the relay received the request, the relay answers `429` with `Retry-After` straight away instead of holding the request. Send a value a little below your own HTTP timeout, so the answer arrives before you give up. Without the header the relay holds a rate-limited request for up to 30s, which suits fire-and-forget callers such as the fleet plugins. A value that is not a whole number is refused with `400 {error: 'invalid_budget'}`. A caller that retries should send it: otherwise it can time out while the relay is still waiting, and the relay then posts the message after the caller has already decided to resend.
 
 ### Health & Diagnostics
@@ -88,6 +92,8 @@ All authenticated endpoints require `X-Relay-Auth` header.
 | `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. Nothing was sent to Discord. |
 | `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
 | `400` | `{error: 'invalid_budget', field: 'X-Relay-Budget-Ms'}` | The budget header is not a whole number of milliseconds. |
+| `400` | `{error: 'invalid_json'}` | The body is not valid JSON. Checked only after `X-Relay-Auth` passes, so an unauthenticated request gets `401` instead. |
+| `413` | `{error: 'payload_too_large'}` | The body is over 100 KB. |
 | `429` | `{error: 'rate_limited', retry_after, may_have_posted: false}` + `Retry-After` header | Discord kept rate-limiting past the relay's 30s window, or past the caller's `X-Relay-Budget-Ms`. Nothing was posted; resend after `retry_after` seconds. Without the budget header a caller whose timeout is under 30s usually gives up before this arrives. |
 | `502` | `{error: 'discord_unavailable', discord_status, may_have_posted}` | Discord answered 5xx. On a write `may_have_posted` is `true`: check before resending, or you may post twice. |
 | `504` | `{error: 'discord_timeout', discord_status: null, may_have_posted}` | Discord did not answer within 10s. Same rule as 502 for writes. |
@@ -95,7 +101,7 @@ All authenticated endpoints require `X-Relay-Auth` header.
 
 `/dm` keeps `ok: false` in every error body. Discord's own 4xx answers are passed through unchanged.
 
-Every `400`, `401` and `403` the relay originates itself is logged as one line, `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] caller=...` (`caller=-` before authentication). Header values, including `X-Relay-Auth`, are never logged.
+Every request except a healthy `/health` or `/` is logged as one line when it finishes, `RELAY_REQ status=... <method> path=... ms=... origin=relay|discord caller=... source=... xff=...`. Every `400`, `401`, `403`, `413` and `415` the relay originates itself also logs `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] [len=...] caller=...` (`caller=-` before authentication; `len` is the length of a rejected id, never the id). Header values, including `X-Relay-Auth`, are never logged; `X-Relay-Source` and `X-Forwarded-For` are logged only after stripping every character a label or address cannot contain.
 
 `GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there.
 
@@ -174,6 +180,13 @@ cd - && git worktree remove ../relay-deploy
 
 ```bash
 gcloud beta run services logs tail discord-relay --region us-central1 --project ktp-score-bot
+```
+
+A failed delivery is visible only here: the fleet plugins never read the HTTP status. Two log-based alerts are worth having, on `RELAY_REFUSED` (a host with a bad channel id or a stale secret) and on bursts of `RELAY_REQ status=502` or `status=504` (Discord failing for everyone). For example, as Cloud Logging filters:
+
+```
+resource.type="cloud_run_revision" AND resource.labels.service_name="discord-relay" AND textPayload:"RELAY_REFUSED"
+resource.type="cloud_run_revision" AND resource.labels.service_name="discord-relay" AND textPayload=~"RELAY_REQ status=50[24] "
 ```
 
 ---

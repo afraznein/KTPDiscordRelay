@@ -19,6 +19,20 @@ the live relay ignores the new header and keeps the 30s hold for everyone.
   originates writes one `RELAY_REFUSED` line with status, method, path, reason,
   field and caller id. A wrong channel id or a stale secret on one host
   previously left no trace except `AUTH_OK` (or nothing, for a `401`).
+- **One `RELAY_REQ` line per request** with status, method, path, duration,
+  origin, caller id, and the sender's `X-Relay-Source` label and
+  `X-Forwarded-For`. `RELAY_REFUSED` also gives the length of a rejected id
+  (never the id) and now covers `413` and `415`.
+- **`X-Relay-Origin: relay | discord` on every response**, so a Discord `401`
+  (bad bot token) can be told from a relay `401` (bad `X-Relay-Auth`).
+- **Optional `X-Relay-Source` request header** naming the sender, for the log.
+
+### Changed
+- **The JSON body is parsed after `X-Relay-Auth` is checked, and a bad body is
+  answered in JSON.** Malformed JSON is `400 {error: 'invalid_json'}` and a body
+  over 100 KB is `413 {error: 'payload_too_large'}`; both were an HTML page with
+  a stack trace in the log. An unauthenticated request with a bad body now gets
+  `401` instead of `400`.
 
 ## [1.3.0] - 2026-12-02
 

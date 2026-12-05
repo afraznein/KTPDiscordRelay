@@ -4,27 +4,56 @@ const express = require('express');
 const { AsyncLocalStorage } = require('async_hooks');
 const app = express();
 
-// One line per request the relay refuses itself. Discord's own 4xx are passed
-// through with res.send and already logged by the route, so only relay bodies
-// (res.json with an `error` string) are matched. Never logs a header value.
-const RELAY_REFUSAL_STATUSES = new Set([400, 401, 403]);
+// X-Relay-Origin says whose status a caller is reading: `discord` when Discord's
+// status is passed through, `relay` otherwise. A Discord 401 (bad bot token) and
+// a relay 401 (bad X-Relay-Auth) need opposite fixes.
+const ORIGIN_HEADER = 'X-Relay-Origin';
+function fromDiscord(res) {
+  return res.set(ORIGIN_HEADER, 'discord');
+}
+
+// A caller may name itself (e.g. ATL1) so a failure in the log can be tied to a
+// host; every fleet host authenticates with the same shared secret.
+const SOURCE_LABEL = /^[A-Za-z0-9._-]{1,32}$/;
+function requestSource(req) {
+  const label = req.header('X-Relay-Source');
+  const source = label === undefined ? '-' : (SOURCE_LABEL.test(label) ? label : 'invalid');
+  const xff = (req.header('X-Forwarded-For') || '').replace(/[^0-9A-Fa-f:., ]/g, '').replace(/ /g, '').slice(0, 100) || '-';
+  return `source=${source} xff=${xff}`;
+}
+
+// One RELAY_REQ line per request (outcome, duration, caller, source), plus a
+// RELAY_REFUSED warning for each refusal the relay originates. Discord's own 4xx
+// are logged by the route. Never logs a header value other than the source ones.
+const RELAY_REFUSAL_STATUSES = new Set([400, 401, 403, 413, 415]);
+const QUIET_PATHS = new Set(['/health', '/']);
 app.use((req, res, next) => {
+  const started = Date.now();
+  res.set(ORIGIN_HEADER, 'relay');
   const sendJson = res.json.bind(res);
   res.json = (body) => {
     res.locals.relayBody = body;
     return sendJson(body);
   };
   res.on('finish', () => {
-    const b = res.locals.relayBody;
-    if (!RELAY_REFUSAL_STATUSES.has(res.statusCode) || !b || typeof b.error !== 'string') return;
-    const field = typeof b.field === 'string' ? ` field=${b.field}` : '';
+    const status = res.statusCode;
+    const origin = res.get(ORIGIN_HEADER);
     const caller = req.caller ? req.caller.id : '-';
-    console.warn(`[${ts()}] RELAY_REFUSED status=${res.statusCode} ${req.method} path=${req.path} reason=${JSON.stringify(b.error)}${field} caller=${caller}`);
+    if (!(QUIET_PATHS.has(req.path) && status < 400)) {
+      console.log(`[${ts()}] RELAY_REQ status=${status} ${req.method} path=${req.path} ms=${Date.now() - started} origin=${origin} caller=${caller} ${requestSource(req)}`);
+    }
+    const b = res.locals.relayBody;
+    if (origin !== 'relay' || !RELAY_REFUSAL_STATUSES.has(status) || !b || typeof b.error !== 'string') return;
+    const field = typeof b.field === 'string' ? ` field=${b.field}` : '';
+    const len = Number.isInteger(res.locals.refusedLength) ? ` len=${res.locals.refusedLength}` : '';
+    console.warn(`[${ts()}] RELAY_REFUSED status=${status} ${req.method} path=${req.path} reason=${JSON.stringify(b.error)}${field}${len} caller=${caller}`);
   });
   next();
 });
 
-app.use(express.json());
+// Parsed per route after requireAuth, so an unauthenticated caller cannot make
+// the relay parse a body, and a parse failure is answered in JSON.
+const parseJson = express.json();
 
 // A caller that times out before the rate-limit window closes says how long it
 // will wait, so a long 429 hold becomes a 429 it can still receive. No header
@@ -319,14 +348,16 @@ const SNOWFLAKE = /^\d{17,20}$/;
 function isSnowflake(v) {
   return typeof v === 'string' && SNOWFLAKE.test(v);
 }
-// Returns the name of the first field that is present but not a snowflake.
+// Returns the first field that is present but not a snowflake, as { field, value }.
 function firstBadId(fields) {
-  for (const [name, v] of Object.entries(fields)) {
-    if (v !== undefined && !isSnowflake(v)) return name;
+  for (const [field, value] of Object.entries(fields)) {
+    if (value !== undefined && !isSnowflake(value)) return { field, value };
   }
   return null;
 }
-function rejectBadId(res, field, extra = {}) {
+// The log gets the rejected value's length, never the value.
+function rejectBadId(res, { field, value }, extra = {}) {
+  res.locals.refusedLength = String(value).length;
   return res.status(400).json({ ...extra, error: 'invalid_id', field });
 }
 function isDotSegment(v) {
@@ -412,7 +443,7 @@ app.get('/whoami', requireAuth, async (_req, res) => {
     const url = `${DISCORD_API}/users/@me`;
     const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
     const text = await r.text();
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'GET /whoami', e);
   }
@@ -427,7 +458,7 @@ app.get('/messages', requireAuth, async (req, res) => {
     if (bad) return rejectBadId(res, bad);
     // Paging cursors are any id-like number; callers page from `after=0`.
     for (const [field, v] of Object.entries({ after, around })) {
-      if (v !== undefined && !/^\d{1,20}$/.test(String(v))) return rejectBadId(res, field);
+      if (v !== undefined && !/^\d{1,20}$/.test(String(v))) return rejectBadId(res, { field, value: v });
     }
 
     let query;
@@ -441,7 +472,7 @@ app.get('/messages', requireAuth, async (req, res) => {
     if (r.status !== 200) {
       console.error(`${ts()} GET /messages error`, { status: r.status, channelId, after, around, limit, body: text?.slice(0, 500) });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'GET /messages', e);
   }
@@ -461,7 +492,7 @@ app.get('/message/:channelId/:messageId', requireAuth, async (req, res) => {
     if (r.status !== 200) {
       console.error(`${ts()} GET /message error`, { status: r.status, channelId, messageId, body: text?.slice(0, 500) });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'GET /message', e);
   }
@@ -472,7 +503,7 @@ app.get('/channel/:channelId', requireAuth, async (req, res) => {
   try {
     const { channelId } = req.params;
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
-    if (!isSnowflake(channelId)) return rejectBadId(res, 'channelId');
+    if (!isSnowflake(channelId)) return rejectBadId(res, { field: 'channelId', value: channelId });
 
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}`;
     const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
@@ -480,7 +511,7 @@ app.get('/channel/:channelId', requireAuth, async (req, res) => {
     if (r.status !== 200) {
       console.error(`${ts()} GET /channel error`, { status: r.status, channelId, body: text?.slice(0, 500) });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'GET /channel', e);
   }
@@ -541,7 +572,7 @@ app.get('/reactions', requireAuth, async (req, res) => {
       const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 3, backoffMs: 600 });
       if (!r.ok) {
         const body = await r.text();
-        return res.status(r.status).send(body);
+        return fromDiscord(res).status(r.status).send(body);
       }
       const page = await r.json();
       if (!Array.isArray(page) || page.length === 0) break;
@@ -583,7 +614,7 @@ app.get('/reactions', requireAuth, async (req, res) => {
 // for the Acknowledge button. The KTPAdminBot listens on its gateway for
 // the resulting button-click interactions — the relay only delivers the
 // button to the channel; it doesn't process clicks itself.
-app.post('/reply', requireAuth, async (req, res) => {
+app.post('/reply', requireAuth, parseJson, async (req, res) => {
   try {
     const { channelId, content, embeds, referenceMessageId, allowed_mentions, components } = req.body || {};
     if (!channelId) return res.status(400).json({ error: 'channelId required' });
@@ -626,7 +657,7 @@ app.post('/reply', requireAuth, async (req, res) => {
         body: text?.slice(0, 500),
       });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'POST /reply', e);
   }
@@ -654,7 +685,7 @@ app.post('/reply', requireAuth, async (req, res) => {
 const THREAD_ARCHIVE_MINUTES = new Set([60, 1440, 4320, 10080]);
 const PUBLIC_THREAD = 11;
 
-app.post('/thread', requireAuth, async (req, res) => {
+app.post('/thread', requireAuth, parseJson, async (req, res) => {
   try {
     const { channelId, name, messageId, autoArchiveDuration } = req.body || {};
     if (!channelId || typeof name !== 'string' || !name.trim()) {
@@ -693,14 +724,14 @@ app.post('/thread', requireAuth, async (req, res) => {
         body: text?.slice(0, 500),
       });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'POST /thread', e);
   }
 });
 
 // Add reaction
-app.post('/react', requireAuth, async (req, res) => {
+app.post('/react', requireAuth, parseJson, async (req, res) => {
   try {
     const { channelId, messageId, emoji } = req.body || {};
     if (!channelId || !messageId || !emoji) {
@@ -715,22 +746,22 @@ app.post('/react', requireAuth, async (req, res) => {
     const text = await r.text();
     if (r.status !== 204) {
       console.error(`${ts()} POST /react error`, { status: r.status, channelId, messageId, emoji, body: text?.slice(0, 500) });
-      return res.status(r.status).type('application/json').send(text || '{}');
+      return fromDiscord(res).status(r.status).type('application/json').send(text || '{}');
     }
-    res.status(204).send();
+    fromDiscord(res).status(204).send();
   } catch (e) {
     sendRelayError(res, 'POST /react', e);
   }
 });
 
 // Direct message
-app.post('/dm', requireAuth, async (req, res) => {
+app.post('/dm', requireAuth, parseJson, async (req, res) => {
   try {
     const { userId, content } = req.body || {};
     if (!userId || typeof content !== 'string' || !content) {
       return res.status(400).json({ ok: false, error: 'userId and content required' });
     }
-    if (!isSnowflake(userId)) return rejectBadId(res, 'userId', { ok: false });
+    if (!isSnowflake(userId)) return rejectBadId(res, { field: 'userId', value: userId }, { ok: false });
 
     // 1) Create or reuse DM channel
     const chResp = await fetchWithRetries(
@@ -740,7 +771,7 @@ app.post('/dm', requireAuth, async (req, res) => {
     );
     if (!chResp.ok) {
       const t = await chResp.text();
-      return res.status(chResp.status).json({ ok: false, step: 'create_dm_channel', body: t });
+      return fromDiscord(res).status(chResp.status).json({ ok: false, step: 'create_dm_channel', body: t });
     }
     const dmChan = await chResp.json();
     if (!dmChan || !dmChan.id) {
@@ -755,7 +786,7 @@ app.post('/dm', requireAuth, async (req, res) => {
     );
     const msgText = await msgResp.text();
     if (!msgResp.ok) {
-      return res.status(msgResp.status).json({ ok: false, step: 'send_dm', body: msgText });
+      return fromDiscord(res).status(msgResp.status).json({ ok: false, step: 'send_dm', body: msgText });
     }
 
     let message = {};
@@ -768,7 +799,7 @@ app.post('/dm', requireAuth, async (req, res) => {
 
 // POST /edit
 // Body: { channelId, messageId, content?, embeds? }
-app.post('/edit', requireAuth, async (req, res) => {
+app.post('/edit', requireAuth, parseJson, async (req, res) => {
   try {
     const { channelId, messageId, content, embeds, allowed_mentions } = req.body || {};
     if (!channelId || !messageId) {
@@ -811,7 +842,7 @@ app.post('/edit', requireAuth, async (req, res) => {
         body: text?.slice(0, 500),
       });
     }
-    res.status(r.status).type('application/json').send(text);
+    fromDiscord(res).status(r.status).type('application/json').send(text);
   } catch (e) {
     sendRelayError(res, 'POST /edit', e);
   }
@@ -830,7 +861,7 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
     const r = await fetchWithRetries(url, { method: 'DELETE', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
     const text = await r.text();
     // Success is 204
-    res.status(r.status).type('application/json').send(text || '{}');
+    fromDiscord(res).status(r.status).type('application/json').send(text || '{}');
   } catch (e) {
     sendRelayError(res, 'DELETE /delete', e);
   }
@@ -838,6 +869,24 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
 
 // Root
 app.get('/', (_req, res) => res.status(200).send(`relay ok @ ${nowIso()}`));
+
+// Body-parser failures arrive here. Without this Express answers in HTML and
+// logs a stack with no route or caller.
+const BODY_ERRORS = {
+  'entity.parse.failed': 'invalid_json',
+  'entity.too.large': 'payload_too_large',
+  'encoding.unsupported': 'unsupported_encoding',
+  'charset.unsupported': 'unsupported_charset',
+};
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const reason = err && BODY_ERRORS[err.type];
+  if (reason) return res.status(err.status || 400).json({ error: reason });
+  if (err && err.type && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: 'invalid_body' });
+  }
+  sendRelayError(res, `${req.method} ${req.path}`, err);
+});
 
 // Start (skipped when required as a module, e.g. by tests)
 if (require.main === module) {
