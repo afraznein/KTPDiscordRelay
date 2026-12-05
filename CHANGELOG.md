@@ -2,7 +2,7 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
-## [Unreleased]
+## [1.4.0] - Unreleased
 
 Not deployed. Needs a new Cloud Run revision of `discord-relay`; until then
 the live relay ignores the new header and keeps the 30s hold for everyone.
@@ -33,6 +33,11 @@ the live relay ignores the new header and keeps the 30s hold for everyone.
   over 100 KB is `413 {error: 'payload_too_large'}`; both were an HTML page with
   a stack trace in the log. An unauthenticated request with a bad body now gets
   `401` instead of `400`.
+
+### Documentation
+- **The README error table lists every answer the relay produces itself**, split
+  into refusals (immediate) and Discord failures, with when each one arrives, so a
+  caller can see which rows its own timeout lets it receive.
 
 ### Fixed
 - **A write whose Discord body stalls after the headers is `504` with
@@ -158,7 +163,7 @@ rollback target.
   `test/thread.test.js` covers auth, both Discord routes, the 400s, and the
   100-char cut with a stubbed `fetch`.
 
-## [Unreleased]
+## [1.4.0] - Unreleased
 
 > **DEPLOYED 2026-08-19 — Cloud Run revision `discord-relay-00038-scw`, 100% of traffic**
 > (re-verified serving 100% as `latestReadyRevision` on 2026-08-29 via
