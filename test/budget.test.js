@@ -119,7 +119,7 @@ test('caller budget and refusal logging', async (t) => {
     assert.equal(calls.length, 0);
     const lines = refusals();
     assert.equal(lines.length, 1);
-    assert.match(lines[0], /status=400 POST path=\/reply reason="invalid_id" field=channelId caller=legacy-shared/);
+    assert.match(lines[0], /status=400 POST path=\/reply reason="invalid_id" field=channelId len=5 caller=legacy-shared/);
   });
 
   await t.test('a wrong secret is logged as 401 and the secret is not', async () => {
