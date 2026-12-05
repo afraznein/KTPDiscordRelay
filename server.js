@@ -221,15 +221,16 @@ const RATE_LIMIT_DEADLINE_MS = 30_000;
 const RATE_LIMIT_MAX_ATTEMPTS = 10;
 const RATE_LIMIT_MIN_WAIT_MS = 50;
 
-// kind: 'rate_limited' | 'upstream' (Discord 5xx) | 'timeout' | 'transport'
+// kind: 'rate_limited' | 'upstream' (Discord 5xx, or a body that is not JSON) | 'timeout' | 'transport'
 class DiscordError extends Error {
-  constructor(kind, message, { status = null, retryAfterMs = null, isWrite = false } = {}) {
+  constructor(kind, message, { status = null, retryAfterMs = null, isWrite = false, method = 'GET' } = {}) {
     super(message);
     this.name = 'DiscordError';
     this.kind = kind;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
     this.isWrite = isWrite;
+    this.method = method;
   }
 }
 
@@ -252,6 +253,37 @@ function parseRetryAfterBody(text) {
   }
 }
 
+// Requests rate-limited on one channel would otherwise all resend in the same
+// millisecond and most of them be rejected again.
+function withJitter(ms) {
+  return ms + Math.floor(Math.random() * Math.min(ms * 0.2, 1000));
+}
+
+// Rate-limit waits a shutdown can cut short. Cloud Run kills the container a few
+// seconds after SIGTERM, which is shorter than the longest wait.
+const pendingWaits = new Set();
+let draining = false;
+
+// Resolves true when the wait ran out, false when beginDrain() cut it short.
+function waitForRetry(ms) {
+  return new Promise((resolve) => {
+    const wake = () => { clearTimeout(timer); pendingWaits.delete(wake); resolve(false); };
+    const timer = setTimeout(() => { pendingWaits.delete(wake); resolve(true); }, ms);
+    pendingWaits.add(wake);
+  });
+}
+
+// Every rate-limited request still waiting answers 429 now, and new ones do not
+// wait, so in-flight requests finish before the process is killed.
+function beginDrain() {
+  draining = true;
+  for (const wake of [...pendingWaits]) wake();
+}
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+// The body is read here, inside the retry policy, because the 10s timeout also
+// covers it: a write whose 200 body stalls has still posted.
 async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 600, deadlineMs = RATE_LIMIT_DEADLINE_MS } = {}) {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const started = Date.now();
@@ -264,6 +296,16 @@ async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 60
 
   let failures = 0;      // 5xx / transport attempts, bounded by `retries`
   let rateLimited = 0;   // 429 attempts, bounded by the deadline
+  let blind429s = 0;     // 429s that said nothing about when to retry
+  let uncertain = false; // an earlier attempt failed after Discord may have acted on it
+
+  const retryOrThrow = async (err) => {
+    if (isWrite || failures >= retries) throw err;
+    uncertain = true;
+    await sleep(backoffMs * Math.pow(2, failures));
+    failures++;
+  };
+  const isTimeout = (e) => e && (e.name === 'TimeoutError' || e.name === 'AbortError');
 
   for (;;) {
     let resp;
@@ -273,51 +315,71 @@ async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 60
         signal: options.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch (e) {
-      const timedOut = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
-      const err = new DiscordError(timedOut ? 'timeout' : 'transport', `${method} ${url}: ${e && e.message}`, { isWrite });
       // Don't resend a write on a transport error/timeout — it may have committed.
-      if (isWrite || failures >= retries) throw err;
-      await sleep(backoffMs * Math.pow(2, failures));
-      failures++;
+      await retryOrThrow(new DiscordError(isTimeout(e) ? 'timeout' : 'transport', `${method} ${url}: ${e && e.message}`, { isWrite, method }));
       continue;
     }
 
     if (resp.status === 429) {
       const body = await resp.text().catch(() => '');
       const retryAfterMs = parseRetryAfterHeader(resp.headers.get('retry-after')) ?? parseRetryAfterBody(body);
-      const waitMs = Math.max(retryAfterMs ?? backoffMs * Math.pow(2, rateLimited), RATE_LIMIT_MIN_WAIT_MS);
+      if (retryAfterMs === null) blind429s++;
+      const baseWaitMs = Math.max(retryAfterMs ?? backoffMs * Math.pow(2, rateLimited), RATE_LIMIT_MIN_WAIT_MS);
+      const waitMs = withJitter(baseWaitMs);
       rateLimited++;
       const budget = requestBudget.getStore();
       const remaining = Math.min(
         deadlineMs - (Date.now() - started),
         budget ? budget.deadlineAt - Date.now() : Infinity,
       );
-      if (rateLimited >= RATE_LIMIT_MAX_ATTEMPTS || waitMs > remaining) {
-        throw new DiscordError('rate_limited', `HTTP 429 ${url} body=${body.slice(0, 200)}`, {
-          status: 429, retryAfterMs: retryAfterMs ?? waitMs, isWrite,
-        });
+      const giveUp = () => new DiscordError('rate_limited', `HTTP 429 ${url} body=${body.slice(0, 200)}`, {
+        status: 429, retryAfterMs: retryAfterMs ?? baseWaitMs, isWrite, method,
+      });
+      // A 429 with no retry time is not Discord's per-route limit (an edge block
+      // looks like this), and every resend into it counts against the bot.
+      if (draining || blind429s > 1 || rateLimited >= RATE_LIMIT_MAX_ATTEMPTS || waitMs > remaining) {
+        throw giveUp();
       }
-      await sleep(waitMs);
+      if (!await waitForRetry(waitMs)) throw giveUp();
       continue;
     }
 
     if (resp.status >= 500) {
       const body = await resp.text().catch(() => '');
-      const err = new DiscordError('upstream', `HTTP ${resp.status} ${url} body=${body.slice(0, 200)}`, { status: resp.status, isWrite });
-      if (isWrite || failures >= retries) throw err;
-      await sleep(backoffMs * Math.pow(2, failures));
-      failures++;
+      await retryOrThrow(new DiscordError('upstream', `HTTP ${resp.status} ${url} body=${body.slice(0, 200)}`, { status: resp.status, isWrite, method }));
       continue;
     }
 
-    return resp;
+    let text;
+    try {
+      text = await resp.text();
+    } catch (e) {
+      await retryOrThrow(new DiscordError(isTimeout(e) ? 'timeout' : 'transport',
+        `${method} ${url}: HTTP ${resp.status} body unreadable: ${e && e.message}`, { status: resp.status, isWrite, method }));
+      continue;
+    }
+    const out = new Response(NULL_BODY_STATUSES.has(resp.status) ? null : text, {
+      status: resp.status, statusText: resp.statusText, headers: resp.headers,
+    });
+    out.retriedAfterUncertain = uncertain;
+    return out;
+  }
+}
+
+// A 2xx whose body is not JSON is Discord failing, not the relay.
+async function readDiscordJson(r, what) {
+  try {
+    return await r.json();
+  } catch (e) {
+    throw new DiscordError('upstream', `${what}: HTTP ${r.status} body is not JSON`, { status: r.status });
   }
 }
 
 // Maps a failed relay call to a status the caller can act on: 429 (resend after
 // retry_after), 502/504 (Discord failed; a write may already have posted, so do
-// not blindly resend), 500 (the relay itself broke).
-function sendRelayError(res, route, e, extra = {}) {
+// not blindly resend), 500 (the relay itself broke). `mayHavePosted` overrides
+// the write rule when the route knows better.
+function sendRelayError(res, route, e, extra = {}, { mayHavePosted } = {}) {
   console.error(`${ts()} ${route} relay error:`, e);
   if (e instanceof DiscordError) {
     if (e.kind === 'rate_limited') {
@@ -331,11 +393,16 @@ function sendRelayError(res, route, e, extra = {}) {
       });
     }
     const timedOut = e.kind === 'timeout';
+    const posted = mayHavePosted !== undefined ? { may_have_posted: mayHavePosted }
+      : e.isWrite ? { may_have_posted: true } : {};
+    // A DELETE or PUT is resent after a 5xx, so whether it took effect is unknown.
+    const unknown = (e.method === 'DELETE' || e.method === 'PUT') ? { outcome_unknown: true } : {};
     return res.status(timedOut ? 504 : 502).json({
       ...extra,
       error: timedOut ? 'discord_timeout' : 'discord_unavailable',
       discord_status: e.status,
-      ...(e.isWrite ? { may_have_posted: true } : {}),
+      ...posted,
+      ...unknown,
       detail: e.message,
     });
   }
@@ -387,8 +454,8 @@ function buildEmojiPathSegment({ name, id }) {
 async function getChannelInfo(channelId) {
   const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}`;
   const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 3, backoffMs: 600 });
-  if (!r.ok) return null;
-  return r.json();
+  if (!r.ok) return { ok: false, status: r.status, info: null };
+  return { ok: true, status: r.status, info: await readDiscordJson(r, 'GET channel') };
 }
 
 // --- tiny in-memory cache for guild emojis (TTL 60s) ---
@@ -411,7 +478,7 @@ async function getGuildEmojiMap(guildId) {
   const url = `${DISCORD_API}/guilds/${encodeURIComponent(guildId)}/emojis`;
   const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 3, backoffMs: 600 });
   if (!r.ok) return {};
-  const arr = await r.json();
+  const arr = await readDiscordJson(r, 'GET guild emojis');
   const map = {};
   for (const e of arr) { map[e.id] = e.name; }
 
@@ -420,12 +487,15 @@ async function getGuildEmojiMap(guildId) {
 }
 
 
+// [] for someone no longer in the guild; null when the lookup itself failed, so
+// a caller never reads "could not check" as "has no roles".
 async function getGuildMemberRoles(guildId, userId) {
   const url = `${DISCORD_API}/guilds/${encodeURIComponent(guildId)}/members/${encodeURIComponent(userId)}`;
   const r = await fetchWithRetries(url, { method: 'GET', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
-  if (!r.ok) return [];
-  const j = await r.json();
-  return Array.isArray(j.roles) ? j.roles : [];
+  if (r.status === 404) return [];
+  if (!r.ok) return null;
+  const j = await readDiscordJson(r, 'GET guild member');
+  return Array.isArray(j && j.roles) ? j.roles : null;
 }
 
 // ---------- Routes ----------
@@ -541,8 +611,8 @@ app.get('/reactions', requireAuth, async (req, res) => {
     if (isDotSegment(emoji)) return res.status(400).json({ error: 'invalid emoji' });
 
     // 1) Determine guild (if any)
-    const chInfo = await getChannelInfo(channelId).catch(() => null);
-    const guildId = chInfo && chInfo.guild_id ? chInfo.guild_id : null;
+    const ch = await getChannelInfo(channelId).catch(() => ({ ok: false }));
+    const guildId = ch.ok && ch.info && ch.info.guild_id ? ch.info.guild_id : null;
 
     // 2) Build emoji segment
     let emojiName = null;
@@ -574,7 +644,7 @@ app.get('/reactions', requireAuth, async (req, res) => {
         const body = await r.text();
         return fromDiscord(res).status(r.status).send(body);
       }
-      const page = await r.json();
+      const page = await readDiscordJson(r, 'GET reactions');
       if (!Array.isArray(page) || page.length === 0) break;
       users.push(...page);
       if (page.length < REACTIONS_PAGE) break;
@@ -591,8 +661,15 @@ app.get('/reactions', requireAuth, async (req, res) => {
       id: u.id,
       username: u.username,
       displayName: u.global_name || u.username,
-      roles: guildId ? await getGuildMemberRoles(guildId, u.id).catch(() => []) : [],
+      roles: !ch.ok ? null : guildId ? await getGuildMemberRoles(guildId, u.id).catch(() => null) : [],
     }));
+    const unknown = out.filter((u) => u.roles === null).length;
+    if (unknown) {
+      console.warn(`${ts()} GET /reactions roles unknown for ${unknown} of ${out.length} reactors`, {
+        channelId, messageId, channelLookup: ch.ok ? 'ok' : (ch.status || 'failed'),
+      });
+      res.set('X-Relay-Partial', 'true');
+    }
     return res.json(out);
   } catch (e) {
     sendRelayError(res, 'GET /reactions', e);
@@ -763,27 +840,37 @@ app.post('/dm', requireAuth, parseJson, async (req, res) => {
     }
     if (!isSnowflake(userId)) return rejectBadId(res, { field: 'userId', value: userId }, { ok: false });
 
-    // 1) Create or reuse DM channel
-    const chResp = await fetchWithRetries(
-      `${DISCORD_API}/users/@me/channels`,
-      { method: 'POST', headers: BASE_HEADERS, body: JSON.stringify({ recipient_id: String(userId) }) },
-      { retries: 2, backoffMs: 600 }
-    );
+    // 1) Create or reuse DM channel. Nothing can have been sent if this fails.
+    let chResp;
+    try {
+      chResp = await fetchWithRetries(
+        `${DISCORD_API}/users/@me/channels`,
+        { method: 'POST', headers: BASE_HEADERS, body: JSON.stringify({ recipient_id: String(userId) }) },
+        { retries: 2, backoffMs: 600 }
+      );
+    } catch (e) {
+      return sendRelayError(res, 'POST /dm', e, { ok: false, step: 'create_dm_channel' }, { mayHavePosted: false });
+    }
     if (!chResp.ok) {
       const t = await chResp.text();
       return fromDiscord(res).status(chResp.status).json({ ok: false, step: 'create_dm_channel', body: t });
     }
-    const dmChan = await chResp.json();
+    const dmChan = await chResp.json().catch(() => null);
     if (!dmChan || !dmChan.id) {
-      return res.status(502).json({ ok: false, error: 'no dm channel id' });
+      return res.status(502).json({ ok: false, error: 'no dm channel id', step: 'create_dm_channel', may_have_posted: false });
     }
 
     // 2) Send the DM
-    const msgResp = await fetchWithRetries(
-      `${DISCORD_API}/channels/${encodeURIComponent(dmChan.id)}/messages`,
-      { method: 'POST', headers: BASE_HEADERS, body: JSON.stringify({ content: truncateSafe(content, 1900) }) },
-      { retries: 2, backoffMs: 600 }
-    );
+    let msgResp;
+    try {
+      msgResp = await fetchWithRetries(
+        `${DISCORD_API}/channels/${encodeURIComponent(dmChan.id)}/messages`,
+        { method: 'POST', headers: BASE_HEADERS, body: JSON.stringify({ content: truncateSafe(content, 1900) }) },
+        { retries: 2, backoffMs: 600 }
+      );
+    } catch (e) {
+      return sendRelayError(res, 'POST /dm', e, { ok: false, step: 'send_dm' });
+    }
     const msgText = await msgResp.text();
     if (!msgResp.ok) {
       return fromDiscord(res).status(msgResp.status).json({ ok: false, step: 'send_dm', body: msgText });
@@ -860,6 +947,12 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
     const url = `${DISCORD_API}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`;
     const r = await fetchWithRetries(url, { method: 'DELETE', headers: BASE_HEADERS }, { retries: 2, backoffMs: 600 });
     const text = await r.text();
+    // An earlier attempt failed after Discord may already have deleted it, and
+    // gone is what the caller asked for.
+    if (r.status === 404 && r.retriedAfterUncertain) {
+      console.warn(`${ts()} DELETE /delete 404 after an uncertain attempt, answering 204`, { channelId, messageId });
+      return res.status(204).send();
+    }
     // Success is 204
     fromDiscord(res).status(r.status).type('application/json').send(text || '{}');
   } catch (e) {
@@ -897,8 +990,9 @@ if (require.main === module) {
   // its grace period and SIGKILL; finish in-flight requests and exit instead.
   process.on('SIGTERM', () => {
     console.log(`${ts()} SIGTERM, draining`);
+    beginDrain();
     server.close(() => process.exit(0));
   });
 }
 
-module.exports = { app, requireAuth, secretsMatch, mentionsAllowed, fetchWithRetries, DiscordError, isSnowflake };
+module.exports = { app, requireAuth, secretsMatch, mentionsAllowed, fetchWithRetries, DiscordError, isSnowflake, beginDrain };

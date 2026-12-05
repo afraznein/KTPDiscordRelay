@@ -34,6 +34,29 @@ the live relay ignores the new header and keeps the 30s hold for everyone.
   a stack trace in the log. An unauthenticated request with a bad body now gets
   `401` instead of `400`.
 
+### Fixed
+- **A write whose Discord body stalls after the headers is `504` with
+  `may_have_posted: true` and `discord_status: 200`, not `500 relay_error`.** The
+  body is now read inside the retry policy. A caller that resent on `500` could
+  post twice, because Discord had already accepted the message. A `200` whose
+  body the relay has to parse and cannot is `502 discord_unavailable`.
+- **A `DELETE` resent after a Discord 5xx or timeout that then finds nothing
+  answers `204`**, not `404`: the first attempt may have deleted it. A `DELETE`
+  or `PUT` that ends in `502`/`504` carries `outcome_unknown: true`.
+- **`GET /reactions` no longer reports a failed role lookup as "no roles".** A
+  reactor whose roles could not be read has `roles: null`, the response carries
+  `X-Relay-Partial: true`, and the relay logs it. Someone who has left the guild
+  still gets `roles: []`.
+- **`/dm` tells the two steps apart.** A failure opening the DM channel is
+  `may_have_posted: false` with `step: 'create_dm_channel'` (no message can have
+  been sent); a failure sending it carries `step: 'send_dm'`.
+- **A `429` with no retry time is resent once, not six times**, and every wait
+  after a `429` has a little random jitter so requests rate-limited together do
+  not all resend in the same millisecond.
+- **On `SIGTERM`, requests waiting out a `429` answer `429` with `Retry-After`
+  at once** instead of being killed mid-wait with no response when Cloud Run's
+  grace period runs out.
+
 ## [1.3.0] - 2026-12-02
 
 Deployed 2026-12-02 as Cloud Run revision `discord-relay-00042-j7z`, built from a
