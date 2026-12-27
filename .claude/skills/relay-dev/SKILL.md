@@ -6,8 +6,8 @@ description: Use BEFORE modifying or deploying the Discord Relay — load-bearin
 # Discord Relay Development
 
 Single Express service (`server.js`) relaying Discord API calls for the whole
-KTP stack. Small codebase, big blast radius: every plugin alert, crash report,
-restart notification, and admin-bot embed flows through it.
+KTP stack. Small codebase, big blast radius: every plugin alert, crash report
+and restart notification flows through it. KTPAdminBot does not use it.
 
 ## Identity (get this right first)
 - Cloud Run service **`discord-relay`** in GCP project **`ktp-score-bot`**,
@@ -34,6 +34,8 @@ alerts, KTPFileDistributor and KTPProfileAggregator. Therefore:
   fields. Additive changes only; new behavior goes on new fields/endpoints.
 - Fleet-side callers are plain curl from Pawn — no retries, no content
   negotiation. Responses must stay simple JSON with stable shapes.
+- `may_have_posted: false` means the relay is certain nothing was posted (a `429`,
+  or a call it never made). Callers resend on it, so when in doubt answer `true`.
 
 ## Security rules
 - `X-Relay-Auth` guards everything. Every new endpoint MUST require it — use the

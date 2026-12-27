@@ -55,19 +55,21 @@ app.use((req, res, next) => {
 // the relay parse a body, and a parse failure is answered in JSON.
 const parseJson = express.json();
 
-// A caller that times out before the rate-limit window closes says how long it
-// will wait, so a long 429 hold becomes a 429 it can still receive. No header
-// keeps the full window, which the fire-and-forget fleet plugins rely on.
+// A caller says how long it will wait, so every wait and every Discord call ends
+// while it is still there to read the answer. No header keeps the full windows,
+// which the fire-and-forget fleet plugins rely on.
 const RELAY_BUDGET_HEADER = 'X-Relay-Budget-Ms';
 const requestBudget = new AsyncLocalStorage();
 app.use((req, res, next) => {
   const raw = req.header(RELAY_BUDGET_HEADER);
   if (raw === undefined) return next();
   if (!/^\d{1,9}$/.test(raw.trim())) {
-    return res.status(400).json({ error: 'invalid_budget', field: RELAY_BUDGET_HEADER });
+    // Answered by requireAuth, so only a caller with a valid secret hears about it.
+    req.invalidBudget = true;
+    return next();
   }
   const budgetMs = Math.min(Number(raw.trim()), RATE_LIMIT_DEADLINE_MS);
-  return requestBudget.run({ deadlineAt: Date.now() + budgetMs }, next);
+  return requestBudget.run({ deadlineAt: Date.now() + budgetMs, called: false }, next);
 });
 
 // ---------- Constants / ENV ----------
@@ -86,7 +88,7 @@ const PORT = process.env.PORT || 8080;
 // still authenticating via RELAY_SHARED_SECRET or RELAY_LEGACY_SECRET) is a
 // "wildcard" caller and keeps today's unrestricted passthrough — that is the
 // grandfather clause for crashreporter @everyone, perf-rollup/fleet-health
-// role+user pings and AdminBot, none of which have been issued a key yet.
+// role+user pings, none of which have been issued a key yet.
 let RELAY_KEYS = [];
 try {
   const raw = process.env.RELAY_KEYS_JSON || '';
@@ -122,7 +124,6 @@ const crypto = require('crypto');
 
 // ---------- Utilities ----------
 function ts() { return new Date().toISOString(); }
-function nowIso() { return ts(); } // keep compatibility
 
 const { version: RELAY_VERSION } = require('./package.json');
 
@@ -154,6 +155,9 @@ function secretsMatch(a, b) {
 // (`AUTH_LEGACY_SECRET_USED path=...`) is unchanged here -- a separate,
 // already-in-flight rotation is watching for it verbatim.
 function requireAuth(req, res, next) {
+  const accept = () => (req.invalidBudget
+    ? res.status(400).json({ error: 'invalid_budget', field: RELAY_BUDGET_HEADER })
+    : next());
   const hdr = req.header('X-Relay-Auth') || '';
   if (!RELAY_SHARED_SECRET) {
     return res.status(401).json({ error: 'unauthorized' });
@@ -169,19 +173,17 @@ function requireAuth(req, res, next) {
     if (!key.secret) continue;
     if (secretsMatch(hdr, key.secret)) {
       req.caller = { id: key.id, mentions: Array.isArray(key.mentions) ? key.mentions.map(String) : [] };
-      console.log(`[${ts()}] AUTH_OK caller=${req.caller.id} path=${req.path}`);
-      return next();
+      return accept();
     }
   }
   if (secretsMatch(hdr, RELAY_SHARED_SECRET)) {
     req.caller = WILDCARD_SHARED_CALLER;
-    console.log(`[${ts()}] AUTH_OK caller=${req.caller.id} path=${req.path}`);
-    return next();
+    return accept();
   }
   if (RELAY_LEGACY_SECRET && secretsMatch(hdr, RELAY_LEGACY_SECRET)) {
     req.caller = WILDCARD_LEGACY_CALLER;
     console.log(`[${ts()}] AUTH_LEGACY_SECRET_USED path=${req.path}`);
-    return next();
+    return accept();
   }
   return res.status(401).json({ error: 'unauthorized' });
 }
@@ -221,9 +223,14 @@ const RATE_LIMIT_DEADLINE_MS = 30_000;
 const RATE_LIMIT_MAX_ATTEMPTS = 10;
 const RATE_LIMIT_MIN_WAIT_MS = 50;
 
+// Under a caller budget, no further Discord call starts with less time than this
+// left: one that Discord accepts after the caller has gone is a message the
+// caller will send again.
+const MIN_SEND_MS = 1_500;
+
 // kind: 'rate_limited' | 'upstream' (Discord 5xx, or a body that is not JSON) | 'timeout' | 'transport'
 class DiscordError extends Error {
-  constructor(kind, message, { status = null, retryAfterMs = null, isWrite = false, method = 'GET' } = {}) {
+  constructor(kind, message, { status = null, retryAfterMs = null, isWrite = false, method = 'GET', notSent = false } = {}) {
     super(message);
     this.name = 'DiscordError';
     this.kind = kind;
@@ -231,6 +238,7 @@ class DiscordError extends Error {
     this.retryAfterMs = retryAfterMs;
     this.isWrite = isWrite;
     this.method = method;
+    this.notSent = notSent; // the relay never made the call
   }
 }
 
@@ -299,20 +307,31 @@ async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 60
   let blind429s = 0;     // 429s that said nothing about when to retry
   let uncertain = false; // an earlier attempt failed after Discord may have acted on it
 
+  const budget = requestBudget.getStore();
+  const budgetLeft = () => (budget ? budget.deadlineAt - Date.now() : Infinity);
+
   const retryOrThrow = async (err) => {
-    if (isWrite || failures >= retries) throw err;
+    const waitMs = backoffMs * Math.pow(2, failures);
+    if (isWrite || failures >= retries || waitMs + MIN_SEND_MS > budgetLeft()) throw err;
     uncertain = true;
-    await sleep(backoffMs * Math.pow(2, failures));
+    await sleep(waitMs);
     failures++;
   };
   const isTimeout = (e) => e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+
+  // The first call of a request may use whatever is left; a later one (the send
+  // after /dm opens its channel, the next page or lookup) needs room to finish.
+  if (budgetLeft() < (budget && budget.called ? MIN_SEND_MS : 1)) {
+    throw new DiscordError('timeout', `${method} ${url}: not sent, caller budget used up`, { isWrite, method, notSent: true });
+  }
+  if (budget) budget.called = true;
 
   for (;;) {
     let resp;
     try {
       resp = await fetch(url, {
         ...options,
-        signal: options.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: options.signal ?? AbortSignal.timeout(Math.max(1, Math.min(FETCH_TIMEOUT_MS, budgetLeft()))),
       });
     } catch (e) {
       // Don't resend a write on a transport error/timeout — it may have committed.
@@ -327,11 +346,7 @@ async function fetchWithRetries(url, options = {}, { retries = 2, backoffMs = 60
       const baseWaitMs = Math.max(retryAfterMs ?? backoffMs * Math.pow(2, rateLimited), RATE_LIMIT_MIN_WAIT_MS);
       const waitMs = withJitter(baseWaitMs);
       rateLimited++;
-      const budget = requestBudget.getStore();
-      const remaining = Math.min(
-        deadlineMs - (Date.now() - started),
-        budget ? budget.deadlineAt - Date.now() : Infinity,
-      );
+      const remaining = Math.min(deadlineMs - (Date.now() - started), budgetLeft() - MIN_SEND_MS);
       const giveUp = () => new DiscordError('rate_limited', `HTTP 429 ${url} body=${body.slice(0, 200)}`, {
         status: 429, retryAfterMs: retryAfterMs ?? baseWaitMs, isWrite, method,
       });
@@ -394,9 +409,9 @@ function sendRelayError(res, route, e, extra = {}, { mayHavePosted } = {}) {
     }
     const timedOut = e.kind === 'timeout';
     const posted = mayHavePosted !== undefined ? { may_have_posted: mayHavePosted }
-      : e.isWrite ? { may_have_posted: true } : {};
+      : e.isWrite ? { may_have_posted: !e.notSent } : {};
     // A DELETE or PUT is resent after a 5xx, so whether it took effect is unknown.
-    const unknown = (e.method === 'DELETE' || e.method === 'PUT') ? { outcome_unknown: true } : {};
+    const unknown = (!e.notSent && (e.method === 'DELETE' || e.method === 'PUT')) ? { outcome_unknown: true } : {};
     return res.status(timedOut ? 504 : 502).json({
       ...extra,
       error: timedOut ? 'discord_timeout' : 'discord_unavailable',
@@ -683,14 +698,11 @@ app.get('/reactions', requireAuth, async (req, res) => {
 // allowed_mentions: optional override. Default behavior strips ALL mentions
 // (parse: []) to prevent accidental pings. Pass an explicit
 // allowed_mentions object (e.g. { roles: ["1002394466700767332"] }) to
-// permit a specific subset — used by KTPAntiCheat verdict embeds for
-// admin-role notifications on multi-flag sessions.
+// permit a specific subset.
 //
 // components: optional Discord interactive-component payload (action rows
-// containing buttons / select menus). Used by KTPAntiCheat verdict embeds
-// for the Acknowledge button. The KTPAdminBot listens on its gateway for
-// the resulting button-click interactions — the relay only delivers the
-// button to the channel; it doesn't process clicks itself.
+// containing buttons / select menus). The relay only delivers it; clicks go to
+// the bot token's own gateway connection, which the relay does not read.
 app.post('/reply', requireAuth, parseJson, async (req, res) => {
   try {
     const { channelId, content, embeds, referenceMessageId, allowed_mentions, components } = req.body || {};
@@ -961,7 +973,9 @@ app.delete('/delete/:channelId/:messageId', requireAuth, async (req, res) => {
 });
 
 // Root
-app.get('/', (_req, res) => res.status(200).send(`relay ok @ ${nowIso()}`));
+app.get('/', (_req, res) => res.status(200).send(`relay ok @ ${ts()}`));
+
+app.use((_req, res) => res.status(404).json({ error: 'not_found' }));
 
 // Body-parser failures arrive here. Without this Express answers in HTML and
 // logs a stack with no route or caller.
