@@ -6,7 +6,7 @@ A Node.js/Express HTTP relay that forwards requests from KTP services to the Dis
 
 Part of the [KTP Competitive Infrastructure](https://github.com/afraznein).
 
-> 1.3.0 is deployed (Cloud Run revision `00042-j7z`, 2026-12-02). [CHANGELOG.md](CHANGELOG.md)
+> 1.4.0 is deployed (Cloud Run revision `00043-x8x`, 2026-12-05). [CHANGELOG.md](CHANGELOG.md)
 > records which commit each revision was built from.
 
 ---
@@ -22,6 +22,8 @@ Enables KTP game server plugins and backend services to communicate with Discord
 - **KTPHLTVRecorder** - HLTV restart notices
 - **KTPAntiCheat API** - ops alerts (per-session verdict embeds go through KTPAdminBot's own gateway, not the relay)
 - **KTPFileDistributor**, **KTPProfileAggregator** and the KTPInfrastructure monitors (crash reporter, perf rollup, fleet health) - distribution results and ops alerts
+- **ktpleague.gg** - league notices, direct messages and roster approval threads (`/reply`, `/dm`, `/thread`; sends `X-Relay-Budget-Ms`)
+- **lan-web** - LAN staff alerts (`/reply`)
 - **KTP Score Parser** (Apps Script) - Match statistics
 - **KTPScoreBot-WeeklyMatches** (Apps Script) - Weekly recaps and leaderboards
 
@@ -96,11 +98,11 @@ Every response carries `X-Relay-Origin`. Rows below are the answers the relay pr
 | `401` | `{error: 'unauthorized'}` | `X-Relay-Auth` is missing or wrong, or the relay has no `RELAY_SHARED_SECRET` set. A `401` with `X-Relay-Origin: discord` is different: the relay's bot token was refused. |
 | `400` | `{error: 'invalid_id', field}` | A channel, message or user id is not a Discord snowflake (17–20 digits, sent as a string). The `/messages` paging cursors `after` and `around` accept any 1–20 digit number, so `after=0` works. |
 | `400` | `{error: 'channelId required'}`, `{error: 'channelId and messageId required'}`, `{error: 'channelId and name required'}`, `{error: 'channelId, messageId and emoji are required'}`, `{error: 'missing channelId/messageId/emoji'}` | A required field is missing (the wording depends on the route). |
-| `400` | `{error: 'content must be a string'}` | `content` on `/reply` or `/dm` is not a string. |
+| `400` | `{error: 'content must be a string'}` | `content` on `/reply` is not a string. `/dm` answers `{ok: false, error: 'userId and content required'}` for a missing or non-string `content`. |
 | `400` | `{error: 'nothing to edit (need content or embeds)'}` | `/edit` with neither `content` nor `embeds`. |
 | `400` | `{error: 'invalid emoji'}` | `/react` or `/reactions` with an emoji made only of dots. |
 | `400` | `{error: 'autoArchiveDuration must be one of 60, 1440, 4320, 10080'}` | `/thread` with an archive duration Discord would refuse. |
-| `400` | `{error: 'invalid_budget', field: 'X-Relay-Budget-Ms'}` | The budget header is not a whole number of milliseconds. |
+| `400` | `{error: 'invalid_budget', field: 'X-Relay-Budget-Ms'}` | The budget header is not a whole number of milliseconds. Checked before `X-Relay-Auth`, so a request with a bad header gets this even without a valid secret. |
 | `400` | `{error: 'invalid_json'}` | The body is not valid JSON. Checked only after `X-Relay-Auth` passes, so an unauthenticated request gets `401` instead. |
 | `413` | `{error: 'payload_too_large'}` | The body is over 100 KB. |
 | `415` | `{error: 'unsupported_encoding'}` or `{error: 'unsupported_charset'}` | The body's `Content-Encoding` or charset cannot be read. |

@@ -49,7 +49,7 @@ gcloud run deploy discord-relay --source . --region us-central1 --project ktp-sc
 ```
 The full sequence is in the `relay-dev` skill.
 
-1.3.0 is deployed (revision `00042-j7z`, from `b7a147c`, 2026-12-02), so `server.js` on `main` describes
+1.4.0 is deployed (revision `00043-x8x`, from `9279406`, 2026-12-05), so `server.js` on `main` describes
 what callers get. CHANGELOG records the commit behind each revision.
 
 ⚠️ **The service runs with `--min-instances=1`** (since revision `00041-qll`, 2026-09-29). With scale-to-zero, the first
@@ -97,6 +97,7 @@ The full list, with the error statuses, is in README § API Endpoints.
 - KTPInfrastructure monitoring - crashreporter, perf-rollup, fleet-health, audit-fleet-drift, deploy.py
 - KTPScoreBot-ScoreParser + KTPScoreBot-WeeklyMatches (Apps Script)
 - KTPAntiCheat API ops alerts, KTPFileDistributor, KTPProfileAggregator
+- ktpleague.gg (`/reply`, `/dm`, `/thread`; sends `X-Relay-Budget-Ms`) and lan-web
 - **Not** KTPAdminBot: per-session verdict embeds and their Acknowledge button go from the AC API through the bot's own listener, so clicks reach the process that handles them
 
 ## Authentication
