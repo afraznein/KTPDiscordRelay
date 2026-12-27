@@ -2,10 +2,10 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
-## [1.4.0] - Unreleased
+## [1.4.0] - 2026-12-05
 
-Not deployed. Needs a new Cloud Run revision of `discord-relay`; until then
-the live relay ignores the new header and keeps the 30s hold for everyone.
+Deployed 2026-12-05 as Cloud Run revision `discord-relay-00043-x8x`, built from
+`9279406`. The previous revision, `00042-j7z`, is the rollback target.
 
 ### Added
 - **`X-Relay-Budget-Ms`: a caller can say how long it will wait.** When Discord
@@ -163,7 +163,9 @@ rollback target.
   `test/thread.test.js` covers auth, both Discord routes, the 400s, and the
   100-char cut with a stubbed `fetch`.
 
-## [1.4.0] - Unreleased
+## 1.1.1 redeploys - 2026-08-17 (`discord-relay-00037-6wd`) and 2026-08-19 (`discord-relay-00038-scw`)
+
+> No version of their own: `package.json` still said `1.1.1` in both.
 
 > **DEPLOYED 2026-08-19 — Cloud Run revision `discord-relay-00038-scw`, 100% of traffic**
 > (re-verified serving 100% as `latestReadyRevision` on 2026-08-29 via
