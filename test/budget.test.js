@@ -93,11 +93,11 @@ test('caller budget and refusal logging', async (t) => {
     calls = [];
     responder = () => json(429, { retry_after: 0.2 }, { 'retry-after': '0.2' });
     const t0 = Date.now();
-    const r = await reply({ channelId: CH, content: 'hi' }, { 'X-Relay-Budget-Ms': '300' });
+    const r = await reply({ channelId: CH, content: 'hi' }, { 'X-Relay-Budget-Ms': '1900' });
     const elapsed = Date.now() - t0;
     assert.equal(r.status, 429);
     assert.equal(calls.length, 2);
-    assert.ok(elapsed < 300, `answered after ${elapsed} ms`);
+    assert.ok(elapsed < 1900, `answered after ${elapsed} ms`);
   });
 
   await t.test('a malformed budget is refused before Discord', async () => {
@@ -109,6 +109,22 @@ test('caller budget and refusal logging', async (t) => {
     assert.equal((await r.json()).error, 'invalid_budget');
     assert.equal(calls.length, 0);
     assert.equal(refusals().length, 1);
+  });
+
+  await t.test('a malformed budget without a valid secret is a 401, and /health ignores it', async () => {
+    calls = [];
+    for (const auth of [{}, { 'X-Relay-Auth': 'not-the-secret-xyz' }]) {
+      const r = await originalFetch(`${base}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Relay-Budget-Ms': '5s', ...auth },
+        body: JSON.stringify({ channelId: CH, content: 'hi' }),
+      });
+      assert.equal(r.status, 401);
+      assert.deepEqual(await r.json(), { error: 'unauthorized' });
+    }
+    const health = await originalFetch(`${base}/health`, { headers: { 'X-Relay-Budget-Ms': '5s' } });
+    assert.equal(health.status, 200);
+    assert.equal(calls.length, 0);
   });
 
   await t.test('a refused id is logged with status, path and reason', async () => {

@@ -2,6 +2,37 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
+## [1.5.0] - Unreleased
+
+Not deployed. Needs a new Cloud Run revision of `discord-relay`.
+
+### Fixed
+- **`X-Relay-Budget-Ms` now bounds the Discord call, not only the wait before it.**
+  A `429` wait could fit the budget and the resend then run past it: the caller
+  timed out, the relay posted anyway, and the caller's retry posted a second copy.
+  Each call now ends when the budget does (`504`, `may_have_posted: true`), and
+  after the first call the relay starts another only with at least 1.5s left.
+- **`/dm` does not send when opening the channel used up the budget**, and says so:
+  `504` with `step: 'send_dm'` and `may_have_posted: false`.
+- **Reads, `DELETE` and `PUT` respect the budget too.** They kept their full retry
+  ladder, so one read could hold a request for most of a minute. `/reactions`
+  stops looking up roles when time is short and sets `X-Relay-Partial: true`.
+- **A bad `X-Relay-Budget-Ms` without a valid secret is `401`, not `400`**, and
+  `/health` and `/` ignore the header.
+
+### Changed
+- A budget under 1.5s never resends after a `429`, and a budget of `0` sends
+  nothing (`504`, `may_have_posted: false`). Requests without the header behave
+  as before.
+- An unknown path answers `404 {error: 'not_found'}` in JSON; it was an HTML page.
+- The `AUTH_OK` log line is gone: `RELAY_REQ` carries the same caller and path plus
+  the outcome. `AUTH_LEGACY_SECRET_USED` is unchanged.
+
+### Tests
+- `test/slow-discord.test.js` runs the relay against a local server that is slow,
+  rate limiting, or fails after posting, and checks both the answer and whether
+  anything was posted.
+
 ## [1.4.0] - 2026-12-05
 
 Deployed 2026-12-05 as Cloud Run revision `discord-relay-00043-x8x`, built from

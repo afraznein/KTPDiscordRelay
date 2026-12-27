@@ -121,6 +121,7 @@ test('request edges', async (t) => {
     assert.equal(r.status, 200);
     const lines = reqLines();
     assert.equal(lines.length, 1);
+    assert.equal(logged.length, 1, 'nothing else is logged for a request that worked');
     assert.match(lines[0], /RELAY_REQ status=200 POST path=\/reply ms=\d+ origin=discord caller=legacy-shared source=ATL1 xff=203\.0\.113\.7/);
     assert.ok(!logged.join('\n').includes(SECRET));
   });
@@ -149,6 +150,15 @@ test('request edges', async (t) => {
     assert.match(refused[0], /reason="invalid_id" field=channelId len=7 caller=legacy-shared/);
     assert.ok(!refused[0].includes('12345'));
     assert.match(reqLines()[0], /status=400 POST path=\/reply .* origin=relay/);
+  });
+
+  await t.test('an unknown path is a JSON 404 from the relay', async () => {
+    reset();
+    const r = await raw('/nope', { method: 'GET' });
+    assert.equal(r.status, 404);
+    assert.equal(r.headers.get('x-relay-origin'), 'relay');
+    assert.match(r.headers.get('content-type'), /application\/json/);
+    assert.deepEqual(await r.json(), { error: 'not_found' });
   });
 
   await t.test('a healthy /health is not logged', async () => {
