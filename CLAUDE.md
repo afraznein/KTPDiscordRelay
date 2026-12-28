@@ -49,8 +49,8 @@ gcloud run deploy discord-relay --source . --region us-central1 --project ktp-sc
 ```
 The full sequence is in the `relay-dev` skill.
 
-1.4.0 is deployed (revision `00043-x8x`, from `9279406`, 2026-12-05), and `main` carries
-1.5.0, not deployed yet. CHANGELOG records the commit behind each revision.
+1.5.0 is deployed (revision `00044-kdh`, from `aa3f16b`, 2026-12-28). CHANGELOG records the
+commit behind each revision.
 
 ⚠️ **The service runs with `--min-instances=1`** (since revision `00041-qll`, 2026-09-29). With scale-to-zero, the first
 burst after 15–20 minutes of fleet-wide quiet hit a cold container, and the plugins' 3 s `/health` prewarm timed out on

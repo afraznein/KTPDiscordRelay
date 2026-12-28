@@ -2,9 +2,10 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-12-28
 
-Not deployed. Needs a new Cloud Run revision of `discord-relay`.
+Deployed 2026-12-28 as Cloud Run revision `discord-relay-00044-kdh`, built from
+`aa3f16b`. The previous revision, `00043-x8x`, is the rollback target.
 
 ### Fixed
 - **`X-Relay-Budget-Ms` now bounds the Discord call, not only the wait before it.**
