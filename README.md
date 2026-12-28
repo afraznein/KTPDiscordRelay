@@ -6,7 +6,7 @@ A Node.js/Express HTTP relay that forwards requests from KTP services to the Dis
 
 Part of the [KTP Competitive Infrastructure](https://github.com/afraznein).
 
-> 1.4.0 is deployed (Cloud Run revision `00043-x8x`, 2026-12-05). [CHANGELOG.md](CHANGELOG.md)
+> 1.5.0 is deployed (Cloud Run revision `00044-kdh`, 2026-12-28). [CHANGELOG.md](CHANGELOG.md)
 > records which commit each revision was built from, and what `main` has that is not deployed yet.
 
 ---
