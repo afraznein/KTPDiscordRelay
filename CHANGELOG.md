@@ -2,6 +2,25 @@
 
 All notable changes to KTP Discord Relay will be documented in this file.
 
+## [1.5.1] - not deployed yet
+
+### Fixed
+- **A request whose caller hung up is logged.** The log line was written only when the
+  answer was delivered, so a post that outlived its caller's timeout left no trace.
+  `RELAY_GONE` is now logged when the caller leaves, and `RELAY_REQ` with
+  `caller_gone=true` when the outcome is known. Other `RELAY_REQ` lines are unchanged.
+- **A malformed bot token no longer appears in errors.** With a line break inside it,
+  `fetch` quoted the whole header value, and the relay logged that and returned it to
+  the caller in `detail`. The token is replaced by `[redacted]` in both.
+
+### Changed
+- Dependencies updated within their current major versions to clear the open
+  advisories (`npm audit fix`; only `package-lock.json` moved).
+
+### Docs
+- README: `/dm` adds `ok: false` only to answers it makes itself, not to a `401`, an
+  `invalid_budget` or an unreadable body.
+
 ## [1.5.0] - 2026-12-28
 
 Deployed 2026-12-28 as Cloud Run revision `discord-relay-00044-kdh`, built from

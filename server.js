@@ -35,18 +35,38 @@ app.use((req, res, next) => {
     res.locals.relayBody = body;
     return sendJson(body);
   };
-  res.on('finish', () => {
+  let gone = false;
+  let logged = false;
+  const logOutcome = () => {
+    if (logged) return;
+    logged = true;
     const status = res.statusCode;
     const origin = res.get(ORIGIN_HEADER);
     const caller = req.caller ? req.caller.id : '-';
     if (!(QUIET_PATHS.has(req.path) && status < 400)) {
-      console.log(`[${ts()}] RELAY_REQ status=${status} ${req.method} path=${req.path} ms=${Date.now() - started} origin=${origin} caller=${caller} ${requestSource(req)}`);
+      console.log(`[${ts()}] RELAY_REQ status=${status} ${req.method} path=${req.path} ms=${Date.now() - started} origin=${origin} caller=${caller} ${requestSource(req)}${gone ? ' caller_gone=true' : ''}`);
     }
     const b = res.locals.relayBody;
     if (origin !== 'relay' || !RELAY_REFUSAL_STATUSES.has(status) || !b || typeof b.error !== 'string') return;
     const field = typeof b.field === 'string' ? ` field=${b.field}` : '';
     const len = Number.isInteger(res.locals.refusedLength) ? ` len=${res.locals.refusedLength}` : '';
     console.warn(`[${ts()}] RELAY_REFUSED status=${status} ${req.method} path=${req.path} reason=${JSON.stringify(b.error)}${field}${len} caller=${caller}`);
+  };
+  // 'finish' never fires once the caller has hung up: log that at once as
+  // RELAY_GONE, and the outcome when the route ends the answer.
+  const end = res.end.bind(res);
+  res.end = (...args) => {
+    const out = end(...args);
+    if (gone) logOutcome();
+    return out;
+  };
+  res.on('finish', logOutcome);
+  res.on('close', () => {
+    if (logged) return;
+    gone = true;
+    if (res.writableEnded) return logOutcome();
+    if (QUIET_PATHS.has(req.path)) return;
+    console.log(`[${ts()}] RELAY_GONE ${req.method} path=${req.path} ms=${Date.now() - started} caller=${req.caller ? req.caller.id : '-'} ${requestSource(req)}`);
   });
   next();
 });
@@ -121,6 +141,7 @@ const WILDCARD_SHARED_CALLER = Object.freeze({ id: 'legacy-shared', mentions: nu
 const WILDCARD_LEGACY_CALLER = Object.freeze({ id: 'legacy-rotation', mentions: null });
 
 const crypto = require('crypto');
+const { inspect } = require('util');
 
 // ---------- Utilities ----------
 function ts() { return new Date().toISOString(); }
@@ -129,6 +150,15 @@ const { version: RELAY_VERSION } = require('./package.json');
 
 function discordStyleUA() {
   return `DiscordBot (https://github.com/discord/discord-api-docs, v10) Relay/${RELAY_VERSION}`;
+}
+
+// fetch() quotes a header value it rejects, so a token with a line break in it
+// would reach the log and the caller. The pieces cover a token split by wrapping.
+const TOKEN_FORMS = [DISCORD_BOT_TOKEN.trim(), ...DISCORD_BOT_TOKEN.split(/[^\x21-\x7e]+/).filter((p) => p.length >= 8)]
+  .filter(Boolean)
+  .sort((a, b) => b.length - a.length);
+function redactToken(text) {
+  return TOKEN_FORMS.reduce((s, form) => s.split(form).join('[redacted]'), String(text));
 }
 
 // Shared headers for Discord API
@@ -395,7 +425,7 @@ async function readDiscordJson(r, what) {
 // not blindly resend), 500 (the relay itself broke). `mayHavePosted` overrides
 // the write rule when the route knows better.
 function sendRelayError(res, route, e, extra = {}, { mayHavePosted } = {}) {
-  console.error(`${ts()} ${route} relay error:`, e);
+  console.error(`${ts()} ${route} relay error:`, redactToken(inspect(e)));
   if (e instanceof DiscordError) {
     if (e.kind === 'rate_limited') {
       const secs = (e.retryAfterMs ?? 1000) / 1000;
@@ -418,10 +448,10 @@ function sendRelayError(res, route, e, extra = {}, { mayHavePosted } = {}) {
       discord_status: e.status,
       ...posted,
       ...unknown,
-      detail: e.message,
+      detail: redactToken(e.message),
     });
   }
-  return res.status(500).json({ ...extra, error: 'relay_error', detail: String(e) });
+  return res.status(500).json({ ...extra, error: 'relay_error', detail: redactToken(e) });
 }
 
 // Discord ids are snowflakes. Checking the shape keeps a caller-supplied `..`
