@@ -7,7 +7,7 @@ A Node.js/Express HTTP relay that forwards requests from KTP services to the Dis
 Part of the [KTP Competitive Infrastructure](https://github.com/afraznein).
 
 > 1.5.0 is deployed (Cloud Run revision `00044-kdh`, 2026-12-28). [CHANGELOG.md](CHANGELOG.md)
-> records which commit each revision was built from, and what `main` has that is not deployed yet.
+> records which commit each revision was built from, and what `main` has that is not deployed yet (1.5.1).
 
 ---
 
@@ -110,7 +110,7 @@ Every response carries `X-Relay-Origin`. Rows below are the answers the relay pr
 | `404` | `{error: 'not_found'}` | No such route. With `X-Relay-Origin: discord` it is Discord that did not find the channel, message or user. |
 | `403` | `{error: 'mention_not_allowed', caller}` | A caller with its own key asked to ping a role or user outside its allowlist (`/reply`, `/edit`). |
 
-`/dm` adds `ok: false` to each of these, and its missing-field answer is `{ok: false, error: 'userId and content required'}`.
+`/dm` adds `ok: false` only to the refusals it makes itself: `{ok: false, error: 'userId and content required'}` and `{ok: false, error: 'invalid_id', field: 'userId'}`. A `401`, an `invalid_budget` and every body the relay could not read (`invalid_json`, `payload_too_large` and so on) are answered before `/dm` runs, in the same shape as on any other route, so check the status and not `ok`.
 
 **Discord failed or was slow.** These depend on Discord, so how soon they arrive matters: a caller that has already timed out never sees them.
 
@@ -121,11 +121,11 @@ Every response carries `X-Relay-Origin`. Rows below are the answers the relay pr
 | `504` | `{error: 'discord_timeout', discord_status, may_have_posted?, outcome_unknown?}` | Discord did not answer within 10s or before the caller's budget ended (`discord_status: null`), or sent its headers and then stalled on the body (`discord_status` is what it sent, e.g. `200`, so on a write the message has posted). Same rules as `502`, with one exception: when the budget ran out before the relay made the call, a write says `may_have_posted: false`, because nothing was sent. | With `X-Relay-Budget-Ms`, by the end of the budget. Without it, a write: after 10s, so the fleet plugins (5s) and lan-web (6s) never see it and a 10s caller only just does. A read, `DELETE` or `PUT` is tried up to three times, so up to about 32s. |
 | `500` | `{error: 'relay_error'}` | The relay itself failed. `GET /health` also answers `500 {ok: false, error: 'Missing ...'}` when a required variable is unset. | At once. |
 
-`/dm` keeps `ok: false` in every error body and says which step failed: `step: 'create_dm_channel'` (no message can have been sent, so `may_have_posted: false`) or `step: 'send_dm'`. A DM channel Discord created without an id is `502 {ok: false, error: 'no dm channel id', step: 'create_dm_channel', may_have_posted: false}`.
+Once `/dm` has called Discord, every error body has `ok: false` and says which step failed: `step: 'create_dm_channel'` (no message can have been sent, so `may_have_posted: false`) or `step: 'send_dm'`. A DM channel Discord created without an id is `502 {ok: false, error: 'no dm channel id', step: 'create_dm_channel', may_have_posted: false}`.
 
 **Answers the relay rewrites.** A `DELETE` that was resent after a 5xx or timeout and then got `404` answers `204`, because the first attempt may have deleted it. `GET /reactions` answers `200` with `roles: null` and `X-Relay-Partial: true` for a reactor whose roles could not be read (below).
 
-Every request except a healthy `/health` or `/` is logged as one line when it finishes, `RELAY_REQ status=... <method> path=... ms=... origin=relay|discord caller=... source=... xff=...`. Every `400`, `401`, `403`, `413` and `415` the relay originates itself also logs `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] [len=...] caller=...` (`caller=-` before authentication; `len` is the length of a rejected id, never the id). Header values, including `X-Relay-Auth`, are never logged; `X-Relay-Source` and `X-Forwarded-For` are logged only after stripping every character a label or address cannot contain.
+Every request except a healthy `/health` or `/` is logged as one line when it finishes, `RELAY_REQ status=... <method> path=... ms=... origin=relay|discord caller=... source=... xff=...`. If the caller hangs up first, `RELAY_GONE <method> path=... ms=... caller=... source=... xff=...` is logged at once, and the `RELAY_REQ` line follows with `caller_gone=true` when the relay knows the outcome; its `status` is then the answer nobody received. Every `400`, `401`, `403`, `413` and `415` the relay originates itself also logs `RELAY_REFUSED status=... <method> path=... reason="..." [field=...] [len=...] caller=...` (`caller=-` before authentication; `len` is the length of a rejected id, never the id). Header values, including `X-Relay-Auth`, are never logged, and the bot token is cut out of every error the relay logs or returns; `X-Relay-Source` and `X-Forwarded-For` are logged only after stripping every character a label or address cannot contain.
 
 `GET /reactions` pages through reactors 100 at a time up to 1,000, and sets `X-Relay-Truncated: true` when it stops there. A reactor whose roles could not be looked up (the channel or member lookup failed or stayed rate-limited) has `roles: null`, not `[]`, and the response carries `X-Relay-Partial: true`; `[]` means the lookup worked and found no roles, or the user has left the guild.
 
